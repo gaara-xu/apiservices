@@ -27,8 +27,8 @@ def cleanup_log(runtime=None, now=None):
 
 
 def cleanup_loop(event):
-    """启动时及每小时检查一次，睡眠唤醒或停机后启动也会补做过期清空。"""
+    """启动时及每24小时检查一次，睡眠唤醒或停机后启动也会补做过期清空。"""
     while not event.is_set():
         try:cleanup_log()
         except OSError:pass
-        event.wait(3600)
+        event.wait(24*60*60)

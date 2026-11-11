@@ -86,3 +86,5 @@ Mac启动/重启就绪后，按通往110的路由获取本机IPv4，通过已有
 复用background_jobs记录image.download任务、打包清单及哈希；确认保存后复用image.cleanup并保留like标签与特征，审计沿用队列及图片归档事件。
 
 2026-11-11：无结构变更；image.discard复用background_jobs，删除记录discard_unreviewed审计及missing状态；人工改判沿用移动与学习请求审计。
+
+2026-11-11：直接删除沿用archived状态和delete_original审计，不新增或修改特征记录，无结构变更。

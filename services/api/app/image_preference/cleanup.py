@@ -1,4 +1,4 @@
-"""保留人工特征后清理不喜欢原图，历史喜好继续参与后续调整。"""
+"""直接清理原图，保留已有模型与特征记录，历史喜好继续参与后续调整。"""
 import hashlib
 import json
 import math
@@ -44,67 +44,23 @@ def cleanup_notlike():
 
 
 def delete_image(payload):
-    """喜欢/不喜欢单图任务校验下载快照、并发哈希及取特征，短事务内归档再删除；任务重试保持幂等。"""
-    from .ai import config, control_lock
+    """直接删除指定分类的原图，保留既有模型与特征，不等待学习或补做归档。"""
     from ..background import RetryTask
     folder=payload.get('folder','notlike')
     if folder not in ('like','notlike'):raise ValueError('不支持的清理目录')
-    root=service.folder_config()[folder]
-    if str(root)!=payload['root']:return {'status':'skipped','reason':'目录配置已变化'}
-    with connect() as conn,conn.cursor() as cur:
-        cur.execute('SELECT * FROM image_items WHERE id=%s',(payload['image_id'],));row=cur.fetchone()
-        cur.execute('SELECT feature FROM image_retained_samples WHERE image_id=%s',(payload['image_id'],));retained=cur.fetchone()
-    if not row or row['folder']!=folder or row['root_path']!=str(root) or row['state'] not in (folder,'archived'):
-        return {'status':'skipped','reason':'图片已变更分类'}
-    path=service.safe_path(root,row['relative_path'])
-    if row['state']=='archived' and not path.exists() and retained:return {'status':'already_deleted'}
     try:
-        stat=path.stat()
-        if (stat.st_size,stat.st_mtime_ns)!=(row['size_bytes'],row['mtime_ns']):raise ValueError('原图已变化，保留')
-        digest=hashlib.sha256()
-        with path.open('rb') as stream:
-            for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
-        checksum=digest.hexdigest()
-        if payload.get('expected_sha256',checksum)!=checksum:
-            return {'status':'skipped','reason':'原图与下载快照不一致，保留'}
-        if retained:
-            feature=json.loads(retained['feature']) if isinstance(retained['feature'],str) else retained['feature']
-        else:
-            with connect() as conn,conn.cursor() as cur:
-                cur.execute("SELECT j.* FROM image_ai_jobs j JOIN image_ai_runs r ON r.id=j.run_id WHERE j.image_id=%s AND j.label=%s AND j.state='completed' AND r.kind='train' AND r.state='completed' AND JSON_UNQUOTE(JSON_EXTRACT(j.result,'$.content_sha256'))=%s ORDER BY j.updated_at DESC LIMIT 1",(row['id'],folder,checksum))
-                job=cur.fetchone()
-            if not job:return {'status':'skipped','reason':'尚无已完成学习的匹配特征'}
-            with httpx.Client(trust_env=False,timeout=10) as client:
-                response=client.get(config()['mac_url']+'/api/v1/preference/features/'+job['run_id']+'/'+job['id'])
-                if response.status_code==404:return {'status':'skipped','reason':'Mac特征缺失，保留原图'}
-                response.raise_for_status();feature=response.json()
-        vector=feature.get('embedding',[])
-        if feature.get('label')!=folder or feature.get('content_sha256')!=checksum or len(vector)!=1152 or not all(isinstance(v,(int,float)) and math.isfinite(v) for v in vector):
-            raise ValueError('特征校验未通过，保留原图')
-        # 仅发布归档及删图阶段串行，耗时哈希和网络请求已在锁外并发完成。
-        with control_lock() as (conn,cur):
-            cur.execute("SELECT id FROM image_ai_runs WHERE kind='train' AND state IN ('running','finalizing','stopping') LIMIT 1")
-            if cur.fetchone():raise RetryTask('等待本轮喜好更新完成后删除原图')
-            with service.locked_connection() as image_conn,image_conn.cursor() as items:
-                items.execute('SELECT * FROM image_items WHERE id=%s',(row['id'],));latest=items.fetchone()
-                if not latest or latest['folder']!=folder or latest['relative_path']!=row['relative_path'] or latest['state'] not in (folder,'archived') or latest['root_path']!=str(root):
-                    return {'status':'skipped','reason':'图片分类已变化'}
-                current=path.stat()
-                if (current.st_ino,current.st_size,current.st_mtime_ns)!=(stat.st_ino,stat.st_size,stat.st_mtime_ns):
-                    raise ValueError('清理期间文件变化，未删除')
-                items.execute("INSERT INTO image_retained_samples(image_id,label,feature) VALUES(%s,%s,%s) ON DUPLICATE KEY UPDATE feature=VALUES(feature)",(row['id'],folder,json.dumps(feature)))
-                items.execute("UPDATE image_items SET state='archived' WHERE id=%s",(row['id'],))
-                audit(items,service.SERVICE,'image',row['id'],'retain_before_delete',row,{'sha256':checksum,'label':folder});image_conn.commit()
-                path.unlink()
-                audit(items,service.SERVICE,'image',row['id'],'delete_original',None,{'retained':True});image_conn.commit()
+        with service.locked_connection() as conn,conn.cursor() as cur:
+            cur.execute('SELECT * FROM image_items WHERE id=%s',(payload['image_id'],));row=cur.fetchone()
+            if not row or row['folder']!=folder or row['root_path']!=payload['root']:
+                return {'status':'skipped','reason':'图片已移出本次删除目录'}
+            path=service.safe_path(row['root_path'],row['relative_path'])
+            path.unlink(missing_ok=True)
+            cur.execute("UPDATE image_items SET state='archived' WHERE id=%s",(row['id'],))
+            audit(cur,service.SERVICE,'image',row['id'],'delete_original',row,{'direct':True,'existing_features_unchanged':True});conn.commit()
         return {'status':'deleted','name':row['relative_path']}
-    except httpx.HTTPError as exc:
-        raise RetryTask('Mac特征服务暂不可用：'+str(exc)) from exc
     except HTTPException as exc:
-        if exc.status_code in (409,423,503):raise RetryTask(str(exc.detail)) from exc
+        if exc.status_code==423:raise RetryTask('等待图片移动完成') from exc
         raise
-    except (OSError,ValueError) as exc:
-        return {'status':'skipped','reason':str(exc),'name':row['relative_path']}
 
 
 @router.post('/discard-unreviewed',status_code=202)
@@ -123,7 +79,7 @@ def discard_unreviewed(source: str):
 
 
 def discard_image(payload):
-    """锁内复查来源及文件身份，只删除快照中仍未复核的原图并审计。"""
+    """锁内复查来源，直接删除仍未复核的原图并审计，不检查内容或学习。"""
     from ..background import RetryTask
     try:
         with service.locked_connection() as conn,conn.cursor() as cur:
@@ -131,10 +87,7 @@ def discard_image(payload):
             if not row or row['folder']!=payload['folder'] or row['state']!=payload['folder'] or row['root_path']!=payload['root']:
                 return {'status':'skipped','reason':'图片已复核或目录变化'}
             path=service.safe_path(row['root_path'],row['relative_path'])
-            if path.exists():
-                stat=path.stat()
-                if (stat.st_size,stat.st_mtime_ns)!=(payload['size_bytes'],payload['mtime_ns']):return {'status':'skipped','reason':'图片已变化'}
-                path.unlink()
+            path.unlink(missing_ok=True)
             cur.execute("UPDATE image_items SET state='missing' WHERE id=%s",(row['id'],))
             audit(cur,service.SERVICE,'image',row['id'],'discard_unreviewed',row,{'deleted':True});conn.commit()
         return {'status':'deleted'}

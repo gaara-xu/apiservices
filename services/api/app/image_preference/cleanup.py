@@ -79,7 +79,7 @@ def discard_unreviewed(source: str):
 
 
 def discard_image(payload):
-    """锁内复查来源，直接删除仍未复核的原图并审计，不检查内容或学习。"""
+    """锁内复查来源及文件身份，只删除快照中仍未复核的原图并审计。"""
     from ..background import RetryTask
     try:
         with service.locked_connection() as conn,conn.cursor() as cur:
@@ -87,7 +87,10 @@ def discard_image(payload):
             if not row or row['folder']!=payload['folder'] or row['state']!=payload['folder'] or row['root_path']!=payload['root']:
                 return {'status':'skipped','reason':'图片已复核或目录变化'}
             path=service.safe_path(row['root_path'],row['relative_path'])
-            path.unlink(missing_ok=True)
+            if path.exists():
+                stat=path.stat()
+                if (stat.st_size,stat.st_mtime_ns)!=(payload['size_bytes'],payload['mtime_ns']):return {'status':'skipped','reason':'图片已变化'}
+                path.unlink()
             cur.execute("UPDATE image_items SET state='missing' WHERE id=%s",(row['id'],))
             audit(cur,service.SERVICE,'image',row['id'],'discard_unreviewed',row,{'deleted':True});conn.commit()
         return {'status':'deleted'}

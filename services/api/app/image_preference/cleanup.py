@@ -105,3 +105,43 @@ def delete_image(payload):
         raise
     except (OSError,ValueError) as exc:
         return {'status':'skipped','reason':str(exc),'name':row['relative_path']}
+
+
+@router.post('/discard-unreviewed',status_code=202)
+def discard_unreviewed(source: str):
+    """按AI来源快照提交未复核删除任务，不创建人工标签或学习请求。"""
+    import uuid
+    from ..background import submit
+    if source not in ('ai_like','ai_notlike'):raise HTTPException(422,'请选择AI喜欢或AI不喜欢')
+    root=service.folder_config()[source];group=str(uuid.uuid4())
+    with connect() as conn,conn.cursor() as cur:
+        cur.execute('SELECT id,size_bytes,mtime_ns FROM image_items WHERE folder=%s AND state=%s AND root_path=%s',(source,source,str(root)))
+        rows=cur.fetchall()
+        for row in rows:submit(cur,'image.discard',dict(row,folder=source,root=str(root)),group)
+        conn.commit()
+    return {'group_id':group if rows else None,'total':len(rows)}
+
+
+def discard_image(payload):
+    """锁内复查来源及文件身份，只删除快照中仍未复核的原图并审计。"""
+    from ..background import RetryTask
+    try:
+        with service.locked_connection() as conn,conn.cursor() as cur:
+            cur.execute('SELECT * FROM image_items WHERE id=%s',(payload['id'],));row=cur.fetchone()
+            if not row or row['folder']!=payload['folder'] or row['state']!=payload['folder'] or row['root_path']!=payload['root']:
+                return {'status':'skipped','reason':'图片已复核或目录变化'}
+            path=service.safe_path(row['root_path'],row['relative_path'])
+            if path.exists():
+                stat=path.stat()
+                if (stat.st_size,stat.st_mtime_ns)!=(payload['size_bytes'],payload['mtime_ns']):return {'status':'skipped','reason':'图片已变化'}
+                path.unlink()
+            cur.execute("UPDATE image_items SET state='missing' WHERE id=%s",(row['id'],))
+            audit(cur,service.SERVICE,'image',row['id'],'discard_unreviewed',row,{'deleted':True});conn.commit()
+        return {'status':'deleted'}
+    except HTTPException as exc:
+        if exc.status_code==423:raise RetryTask('等待复核操作完成') from exc
+        raise
+
+
+from ..background import register
+register('image.discard',discard_image)

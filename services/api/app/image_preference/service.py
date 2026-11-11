@@ -55,7 +55,7 @@ def finalize_move(conn, operation):
         cur.execute("UPDATE image_moves SET state='completed',completed_at=CURRENT_TIMESTAMP,error=NULL WHERE id=%s", (operation['id'],))
         audit(cur, SERVICE, 'image', operation['image_id'], 'move_completed', before,
               {'decision': operation['decision'], 'destination': operation['destination_path'], 'operation_id': operation['id']})
-        if before['folder'] in ('ai_like','ai_notlike') and operation['decision'] in ('like','notlike'):
+        if before['folder'] in ('ai_like','ai_notlike','like','notlike') and operation['decision'] in ('like','notlike'):
             cur.execute('INSERT IGNORE INTO image_learning_requests(id,image_id,label) VALUES(%s,%s,%s)',
                         (operation['id'],operation['image_id'],operation['decision']))
             if cur.rowcount:
@@ -200,7 +200,7 @@ def image_path(image_id):
 
 
 def decide(image_id, decision, ai=False):
-    """按人工确认或AI预测移动图片，拒绝AI覆盖人工标签，并支持同目标重试。"""
+    """按人工确认、回看改判或AI预测移动图片，拒绝AI覆盖人工标签，并支持同目标重试。"""
     roots = folder_config()
     with locked_connection() as conn:
         recover_moves(conn)
@@ -211,7 +211,7 @@ def decide(image_id, decision, ai=False):
                 raise HTTPException(404, '图片不存在')
             if row['state'] == decision:
                 return {'image':public_item(row), 'already_applied':True}
-            allowed = ('all',) if ai else ('all', 'ai_like', 'ai_notlike')
+            allowed = ('all',) if ai else ('all', 'ai_like', 'ai_notlike', 'like', 'notlike')
             if row['folder'] not in allowed or row['state'] != STATES[row['folder']]:
                 raise HTTPException(409, '图片已处理或处于异常状态，请刷新')
             try:

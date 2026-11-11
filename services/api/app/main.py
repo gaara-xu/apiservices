@@ -21,7 +21,7 @@ async def lifespan(app):
     event.set()
 
 
-app = FastAPI(title='apiserver', version=os.getenv('APP_VERSION', '0.11.1'), lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title='apiserver', version=os.getenv('APP_VERSION', '0.11.2'), lifespan=lifespan, docs_url=None, redoc_url=None)
 from .image_preference.cleanup import router as cleanup_router
 from .background import router as queue_router
 from .image_preference.downloads import router as download_router

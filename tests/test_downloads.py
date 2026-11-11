@@ -25,5 +25,5 @@ class DownloadTests(unittest.TestCase):
                     downloads.confirm_download(identifier);submit.assert_not_called()
                     row['payload']['delete_after']=True
                     downloads.confirm_download(identifier);downloads.confirm_download(identifier)
-                    self.assertEqual(submit.call_args_list[0],submit.call_args_list[1])
+                    submit.assert_not_called()
                 self.assertTrue((root/'a.jpg').exists())

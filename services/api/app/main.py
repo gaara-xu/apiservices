@@ -21,13 +21,15 @@ async def lifespan(app):
     event.set()
 
 
-app = FastAPI(title='apiserver', version=os.getenv('APP_VERSION', '0.10.4'), lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title='apiserver', version=os.getenv('APP_VERSION', '0.11.0'), lifespan=lifespan, docs_url=None, redoc_url=None)
 from .image_preference.cleanup import router as cleanup_router
 from .background import router as queue_router
 from .image_preference.downloads import router as download_router
 app.include_router(download_router)
 app.include_router(queue_router)
 app.include_router(cleanup_router)
+from .image_preference.resources import router as resources_router
+app.include_router(resources_router)
 app.include_router(image_router)
 app.include_router(ai_router)
 
@@ -163,3 +165,9 @@ def list_audit(service: str, limit: int = Query(50, ge=1, le=200)):
     with connect() as conn, conn.cursor() as cur:
         cur.execute('SELECT * FROM audit_events WHERE service=%s ORDER BY id DESC LIMIT %s', (service, limit))
         return [decode(row) for row in cur.fetchall()]
+
+
+@app.get('/image-preference/resources',include_in_schema=False)
+def resource_page():
+    """提供独立图片资源管理页面。"""
+    return FileResponse(Path(__file__).parent/'static/resources.html')

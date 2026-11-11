@@ -88,3 +88,5 @@ Mac启动/重启就绪后，按通往110的路由获取本机IPv4，通过已有
 2026-11-11：无结构变更；image.discard复用background_jobs，删除记录discard_unreviewed审计及missing状态；人工改判沿用移动与学习请求审计。
 
 2026-11-11：直接删除沿用archived状态和delete_original审计，不新增或修改特征记录，无结构变更。
+
+2026-11-11 0.11.0：无结构变更，资源管理六目录复用image.cleanup/image.download任务和审计；下载任务payload改为folder，confirm不再提交删除任务。

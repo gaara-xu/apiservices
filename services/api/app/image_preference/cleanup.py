@@ -47,7 +47,7 @@ def delete_image(payload):
     """直接删除指定分类的原图，保留既有模型与特征，不等待学习或补做归档。"""
     from ..background import RetryTask
     folder=payload.get('folder','notlike')
-    if folder not in ('like','notlike'):raise ValueError('不支持的清理目录')
+    if folder not in service.STATES:raise ValueError('不支持的清理目录')
     try:
         with service.locked_connection() as conn,conn.cursor() as cur:
             cur.execute('SELECT * FROM image_items WHERE id=%s',(payload['image_id'],));row=cur.fetchone()

@@ -159,7 +159,7 @@ def stop(kind: Literal['train','screen','all'] = 'all'):
 
 
 def run_details(cur, run):
-    """给指定任务补充新增进度和告警，学习与筛查可同时展示而不互相覆盖。"""
+    """给指定任务补充新增进度，不返回待重试图片明细，学习与筛查可同时展示而不互相覆盖。"""
     if not run:return None
     cur.execute("SELECT COUNT(*) AS amount FROM image_ai_jobs WHERE run_id=%s AND state='completed' AND JSON_EXTRACT(result,'$.reused')=true",(run['id'],))
     run['reused']=cur.fetchone()['amount']
@@ -168,8 +168,6 @@ def run_details(cur, run):
     plan={row['input_kind']:{'total':int(row['total']),'completed':int(row['completed']),'failed':int(row['failed'])} for row in cur.fetchall()}
     run['input_plan']=plan
     run['plan_ready']=sum(value['total'] for value in plan.values())==run['total']
-    cur.execute("SELECT j.image_id,i.relative_path AS name,j.error FROM image_ai_jobs j LEFT JOIN image_items i ON i.id=j.image_id WHERE j.run_id=%s AND j.state='failed' ORDER BY j.updated_at DESC LIMIT 20",(run['id'],))
-    run['warnings']=cur.fetchall()
     return run
 
 
@@ -237,13 +235,13 @@ def callback(body: Callback):
 
 
 def fail_job(job, error):
-    """记录派发错误，最多三次重试，单张失败不会让整个筛选永久卡住。"""
+    """单张图片处理失败直接结束该任务并继续下一张，不进入图片重试。"""
     with control_lock() as (conn, cur):
         cur.execute('SELECT state,attempts FROM image_ai_jobs WHERE id=%s', (job['id'],))
         current = cur.fetchone()
-        if current['state'] == 'completed':
+        if current['state'] in ('completed','failed'):
             return
-        state = 'failed' if current['attempts'] >= 3 else 'pending'
+        state = 'failed'
         cur.execute('UPDATE image_ai_jobs SET state=%s,error=%s WHERE id=%s', (state, error, job['id']))
         if state == 'failed':
             cur.execute('UPDATE image_ai_runs SET failed=failed+1 WHERE id=%s', (job['run_id'],))
@@ -435,8 +433,7 @@ def finish_or_refill(run):
                 model = response.json()
             with control_lock() as (conn, cur):
                 cur.execute('UPDATE image_ai_runs SET model_version=%s WHERE id=%s', (model['model_version'], run['id']))
-                warning = f"训练已完成；{run['failed']}张处理异常保留待重试，已成功样本均已用于训练" if run['failed'] else None
-                set_state(cur, run['id'], 'completed', warning)
+                set_state(cur, run['id'], 'completed', None)
                 cur.execute("SELECT id,model_version FROM image_ai_runs WHERE kind='screen' AND state='running'")
                 for screen in cur.fetchall():
                     cur.execute('UPDATE image_ai_runs SET model_version=%s WHERE id=%s',(model['model_version'],screen['id']))

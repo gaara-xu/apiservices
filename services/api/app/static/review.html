@@ -58,7 +58,7 @@ yes.addEventListener('click' ,()=>decide('like'));no.addEventListener('click',()
 
 let wheelLast=0,wheelUntil=0;
 // 主图及周围空白接管滚轮并阻止页面滚动：上滑仅回看，下一次独立下滑提交不喜欢；惯性滚动不连续提交。
-document.querySelector('.stage').addEventListener('wheel',event=>{if(event.ctrlKey||!event.deltaY)return;event.preventDefault();const now=performance.now(),gap=now-wheelLast;wheelLast=now;if(gap<100||now<wheelUntil||busy||!current||photo.hidden)return;wheelUntil=now+180;if(event.deltaY<0){const index=windowItems.findIndex(item=>item?.id===current.id);const previous=windowItems.slice(0,index).reverse().find(Boolean);if(previous)showImage(previous);}else{void decide('notlike',true);}},{passive:false});
+document.querySelector('.stage').addEventListener('wheel',event=>{if(event.ctrlKey||!event.deltaY)return;event.preventDefault();const now=performance.now(),gap=now-wheelLast;wheelLast=now;if(gap<100||now<wheelUntil||busy||!current||photo.hidden)return;wheelUntil=now+180;if(event.deltaY<0){const index=windowItems.findIndex(item=>item?.id===current.id);const previous=windowItems.slice(0,index).reverse().find(Boolean);if(previous)showImage(previous);}else if(current.state==='like'){const index=windowItems.findIndex(item=>item?.id===current.id);const next=windowItems.slice(index+1).find(Boolean);if(next)showImage(next);}else{void decide('notlike',true);}},{passive:false});
 // 主图双击等同喜欢按钮，复用请求互斥与错误处理，底部按钮保留。
 photo.addEventListener('dblclick',event=>{event.preventDefault();if(!busy&&!photo.hidden)void decide('like');});
 </script></body></html>

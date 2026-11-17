@@ -46,7 +46,5 @@ def migrate():
 
 
 def audit(cur, service, entity, entity_id, action, before, after):
-    """将业务更新前后内容写入同一事务中的审计记录。"""
-    cur.execute('INSERT INTO audit_events(service,entity,entity_id,action,before_data,after_data) VALUES(%s,%s,%s,%s,%s,%s)',
-        (service, entity, str(entity_id), action, json.dumps(before, default=str, ensure_ascii=False) if before else None,
-         json.dumps(after, default=str, ensure_ascii=False)))
+    """兼容旧业务调用的空操作，审计表已移除，不读写或另存审计内容。"""
+    return None

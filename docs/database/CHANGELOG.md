@@ -90,3 +90,6 @@ Mac启动/重启就绪后，按通往110的路由获取本机IPv4，通过已有
 2026-11-11：直接删除沿用archived状态和delete_original审计，不新增或修改特征记录，无结构变更。
 
 2026-11-11 0.11.0：无结构变更，资源管理六目录复用image.cleanup/image.download任务和审计；下载任务payload改为folder，confirm不再提交删除任务。
+
+## 009_remove_audit_events（2026-11-17）
+用户明确要求移除audit_events。先部署0.11.7兼容空操作及移除查询接口，再部署0.11.8执行DROP TABLE IF EXISTS audit_events；删除全部历史审计，不替代存储。旧迁移校验和保持不变，全新安装最终也删除此表。其他表不变。

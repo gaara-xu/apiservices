@@ -53,14 +53,15 @@ class BaseTests(unittest.TestCase):
         with patch('app.main.connect', side_effect=OSError('offline')):
             self.assertEqual(self.client.get('/health/ready').status_code, 503)
 
-    def test_create_audited(self):
-        """创建任务必须同时写入审计并提交。"""
+    def test_create_without_audit(self):
+        """创建任务正常提交且不访问已删除的审计表。"""
         db = FakeDB()
         with patch('app.main.connect', return_value=db):
             result = self.client.post('/api/v1/services/test/tasks', json={'kind':'sample','payload':{'path':'share/a.jpg'}})
         self.assertEqual(result.status_code, 201)
         self.assertTrue(db.committed)
-        self.assertTrue(any('audit_events' in sql for sql, _ in db.statements))
+        self.assertFalse(any('audit_events' in sql for sql, _ in db.statements))
+        self.assertEqual(self.client.get('/api/v1/services/test/audit').status_code,404)
 
     def test_invalid_transition(self):
         """已完成任务不能重新开始，也不得提交。"""

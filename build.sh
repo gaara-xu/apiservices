@@ -18,7 +18,7 @@ CANDIDATE_PORT="${CANDIDATE_PORT:-18110}"
 [[ "$CANDIDATE_PORT" =~ ^[0-9]+$ ]] && (( CANDIDATE_PORT > 1024 && CANDIDATE_PORT < 65536 && CANDIDATE_PORT != 8110 )) || { echo '候选端口无效'; exit 2; }
 PROXY_URL="${PROXY_URL:-http://127.0.0.1:1087}"
 NO_PROXY_LIST="localhost,127.0.0.1,::1,192.168.3.110${NO_PROXY_EXTRA:+,$NO_PROXY_EXTRA}"
-NETWORK_ARGS=(--network host -e "http_proxy=$PROXY_URL" -e "https_proxy=$PROXY_URL" -e "HTTP_PROXY=$PROXY_URL" -e "HTTPS_PROXY=$PROXY_URL" -e "no_proxy=$NO_PROXY_LIST" -e "NO_PROXY=$NO_PROXY_LIST")
+NETWORK_ARGS=(--log-driver json-file --log-opt max-size=19m --log-opt max-file=1 --network host -e "http_proxy=$PROXY_URL" -e "https_proxy=$PROXY_URL" -e "HTTP_PROXY=$PROXY_URL" -e "HTTPS_PROXY=$PROXY_URL" -e "no_proxy=$NO_PROXY_LIST" -e "NO_PROXY=$NO_PROXY_LIST")
 mkdir -p "$RESOURCE_DIR/tmp" "$RESOURCE_DIR/deploy-logs"
 exec 9>"$RESOURCE_DIR/deploy.lock"
 flock -n 9 || { echo '其他部署正在执行'; exit 1; }
@@ -92,7 +92,7 @@ if [[ -n "$OLD_IMAGE" ]]; then
     docker rename apiserver "$BACKUP"
 fi
 NEW_STARTED=1
-docker run -d --name apiserver --label "$action_label" --restart always -e AI_WORKER_ENABLED=1 --env-file "$ENV_FILE" "${NETWORK_ARGS[@]}" -v "$RESOURCE_DIR:/resources" "$IMAGE"
+docker run -d --name apiserver --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock --mount type=bind,src=/gaara/Code/staticPage,dst=/builds --mount type=bind,src=/gaara/Code/AdminPage/dist,dst=/sites/adminpage --mount type=bind,src=/gaara/Code/hman/dist,dst=/sites/hman -v /etc/v2ray:/etc/v2ray:rw -v /usr/local/bin/xray:/usr/local/bin/xray:ro --label "$action_label" --restart always -e AI_WORKER_ENABLED=1 --env-file "$ENV_FILE" "${NETWORK_ARGS[@]}" -v "$RESOURCE_DIR:/resources" "$IMAGE"
 wait_ready apiserver
 SUCCESS=1
 if [[ -n "$OLD_IMAGE" ]]; then

@@ -45,7 +45,7 @@ def locked_connection():
 
 
 def finalize_move(conn, operation):
-    """文件移动完成后原子记录归属及审计，人工AI复核同时登记一次增量学习请求。"""
+    """文件移动完成后原子记录归属及审计，仅复核模式登记增量学习请求，纯筛选不入队。"""
     with conn.cursor() as cur:
         cur.execute('SELECT * FROM image_items WHERE id=%s', (operation['image_id'],))
         before = cur.fetchone()
@@ -55,7 +55,7 @@ def finalize_move(conn, operation):
         cur.execute("UPDATE image_moves SET state='completed',completed_at=CURRENT_TIMESTAMP,error=NULL WHERE id=%s", (operation['id'],))
         audit(cur, SERVICE, 'image', operation['image_id'], 'move_completed', before,
               {'decision': operation['decision'], 'destination': operation['destination_path'], 'operation_id': operation['id']})
-        if before['folder'] in ('ai_like','ai_notlike','like','notlike') and operation['decision'] in ('like','notlike'):
+        if operation.get('review_learning', True) and before['folder'] in ('ai_like','ai_notlike','like','notlike') and operation['decision'] in ('like','notlike'):
             cur.execute('INSERT IGNORE INTO image_learning_requests(id,image_id,label) VALUES(%s,%s,%s)',
                         (operation['id'],operation['image_id'],operation['decision']))
             if cur.rowcount:
@@ -199,8 +199,8 @@ def image_path(image_id):
     return path
 
 
-def decide(image_id, decision, ai=False):
-    """按人工确认、回看改判或AI预测移动图片，拒绝AI覆盖人工标签，并支持同目标重试。"""
+def decide(image_id, decision, ai=False, review_learning=True):
+    """按人工确认、回看改判或AI预测移动图片，拒绝AI覆盖人工标签，并持久保存是否加入复核学习队列并支持同目标重试。"""
     roots = folder_config()
     with locked_connection() as conn:
         recover_moves(conn)
@@ -229,8 +229,8 @@ def decide(image_id, decision, ai=False):
                 raise HTTPException(409, str(exc)) from exc
             operation = {'id':str(uuid.uuid4()), 'image_id':image_id, 'source_path':str(source), 'destination_path':str(target),
                 'destination_root':str(roots[decision]), 'destination_relative':str(target.relative_to(roots[decision])), 'decision':decision,
-                'source_device':stat.st_dev, 'source_inode':stat.st_ino, 'source_size':stat.st_size, 'source_mtime_ns':stat.st_mtime_ns}
-            cur.execute('INSERT INTO image_moves(id,image_id,source_path,destination_path,destination_root,destination_relative,decision,source_device,source_inode,source_size,source_mtime_ns) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', tuple(operation.values()))
+                'source_device':stat.st_dev, 'source_inode':stat.st_ino, 'source_size':stat.st_size, 'source_mtime_ns':stat.st_mtime_ns, 'review_learning':review_learning}
+            cur.execute('INSERT INTO image_moves(id,image_id,source_path,destination_path,destination_root,destination_relative,decision,source_device,source_inode,source_size,source_mtime_ns,review_learning) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', tuple(operation.values()))
             cur.execute("UPDATE image_items SET state='moving' WHERE id=%s", (image_id,))
             audit(cur, SERVICE, 'image', image_id, 'move_prepared', row, operation)
             conn.commit()

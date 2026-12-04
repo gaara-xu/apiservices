@@ -1,0 +1,8 @@
+[Unit]
+Description=Handle a local VPN control request
+[Service]
+ExecStart=/bin/bash /usr/local/libexec/apiserver-vpn-control
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStartSec=45

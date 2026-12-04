@@ -1,0 +1,17 @@
+-- 部署历史和进行中的项目唯一约束，终态释放项目占用
+CREATE TABLE IF NOT EXISTS frontend_deploy_jobs (
+ id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ project VARCHAR(16) NOT NULL,
+ active_project VARCHAR(16) UNIQUE,
+ state VARCHAR(16) NOT NULL,
+ revision VARCHAR(40),
+ created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+ finished_at TIMESTAMP NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS frontend_deploy_logs (
+ id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ job_id BIGINT UNSIGNED NOT NULL,
+ line TEXT NOT NULL,
+ INDEX(job_id,id),
+ FOREIGN KEY(job_id) REFERENCES frontend_deploy_jobs(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4

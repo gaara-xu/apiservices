@@ -5,7 +5,7 @@ import subprocess
 
 ROOT = Path('/Users/gaara/hades/AILocal')
 PROJECT = ROOT / '图像识别'
-DEST = ROOT / 'ollama-models/siglip2-so400m-patch14-384'
+DEST = PROJECT / 'ollama-models/siglip2-so400m-patch14-384'
 
 
 def verify(path, item):

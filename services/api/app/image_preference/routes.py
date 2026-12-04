@@ -14,6 +14,7 @@ router = APIRouter(prefix='/api/v1/image-preference', tags=['图像人工分类'
 
 
 class Decision(BaseModel):
+    mode: Literal["review", "filter"] = "review"
     decision: Literal['like','notlike']
 
 
@@ -60,8 +61,8 @@ def preview(image_id: str):
 
 @router.post('/images/{image_id}/decision')
 def make_decision(image_id: str, body: Decision):
-    """将图片移动至人工指定的喜欢或不喜欢目录，并记录数据库审计。"""
-    return service.decide(image_id, body.decision)
+    """将图片移动至人工指定的喜欢或不喜欢目录，并按模式决定是否登记复核学习。"""
+    return service.decide(image_id, body.decision, review_learning=body.mode == "review")
 
 
 @router.post('/upload', status_code=201)

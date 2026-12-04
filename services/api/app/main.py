@@ -1,9 +1,12 @@
 """多个项目共用接口及人工图像分类页面，不执行模型。"""
+import asyncio
+from . import task_scheduler, site_release, service_addresses
 import json
 import os
 import uuid
 from typing import Literal
 from pathlib import Path
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from .image_preference.routes import router as image_router
 from fastapi import FastAPI, HTTPException, Query
@@ -15,21 +18,59 @@ from .image_preference.ai import router as ai_router, start_worker
 
 @asynccontextmanager
 async def lifespan(app):
-    """正式容器启动持久任务调度，退出时停止领取新图片。"""
+    """正式实例先登记地址，再启动任务调度；退出时停止领取新图片。"""
+    if os.getenv("AI_WORKER_ENABLED") != "0":
+        await asyncio.to_thread(service_addresses.register_server)
     event, thread = start_worker()
-    yield
-    event.set()
+    worker = asyncio.create_task(task_scheduler.loop()) if os.getenv('AI_WORKER_ENABLED') == '1' else None
+    deploy = asyncio.create_task(site_release.consume()) if worker else None
+    try:
+        yield
+    finally:
+        event.set()
+        if deploy:
+            deploy.cancel()
+            await asyncio.gather(deploy, return_exceptions=True)
+        await task_scheduler.shutdown(worker)
 
 
-app = FastAPI(title='apiserver', version=os.getenv('APP_VERSION', '0.11.8'), lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title='apiserver', version=os.getenv('APP_VERSION', '0.20.5'), lifespan=lifespan, docs_url=None, redoc_url=None)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=['*'],
+    allow_methods=['*'],
+    allow_headers=['*'],
+    allow_credentials=False,
+)
+
 from .image_preference.cleanup import router as cleanup_router
 from .background import router as queue_router
 from .image_preference.downloads import router as download_router
+from .voice import router as voice_router
+app.include_router(voice_router)
+app.include_router(service_addresses.router)
 app.include_router(download_router)
 app.include_router(queue_router)
 app.include_router(cleanup_router)
 from .image_preference.resources import router as resources_router
 app.include_router(resources_router)
+from .humidifier import router as humidifier_router
+from .host_metrics import router as metrics_router
+from .vpn_control import router as vpn_router
+from .agent_chat import router as chat_router
+app.include_router(chat_router)
+from .dashboard import router as dashboard_router
+app.include_router(dashboard_router)
+from .frontend_deploy import router as deploy_router
+app.include_router(deploy_router)
+from .docker_manage import router as docker_router
+app.include_router(docker_router)
+from .voice_maintenance import router as voice_maintenance_router
+app.include_router(voice_maintenance_router)
+app.include_router(task_scheduler.router)
+app.include_router(metrics_router)
+app.include_router(vpn_router)
+app.include_router(humidifier_router)
 app.include_router(image_router)
 app.include_router(ai_router)
 
@@ -163,3 +204,9 @@ def update_task(service: str, task_id: str, body: TaskUpdate):
 def resource_page():
     """提供独立图片资源管理页面。"""
     return FileResponse(Path(__file__).parent/'static/resources.html')
+
+
+@app.get('/apiManger', include_in_schema=False)
+def api_manager_page():
+    """展示110与Mac AI服务的接口用途和调用方法。"""
+    return FileResponse(Path(__file__).parent / 'static/apiManger.html')

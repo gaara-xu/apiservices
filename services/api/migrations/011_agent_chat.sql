@@ -1,0 +1,11 @@
+-- 项目群绑定 Mac 工作目录，消息和任务状态持久保存
+CREATE TABLE IF NOT EXISTS agent_chat_rooms (
+ id CHAR(32) PRIMARY KEY, workspace_path VARCHAR(700) COLLATE utf8mb4_bin NOT NULL UNIQUE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS agent_chat_messages (
+ id BIGINT PRIMARY KEY AUTO_INCREMENT, room_id CHAR(32) NOT NULL,
+ author VARCHAR(16) NOT NULL, body MEDIUMTEXT NOT NULL,
+ target VARCHAR(16), hop TINYINT NOT NULL, status VARCHAR(16) NOT NULL,
+ created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+ INDEX(room_id,id), FOREIGN KEY(room_id) REFERENCES agent_chat_rooms(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4

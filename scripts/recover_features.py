@@ -7,7 +7,7 @@ from pathlib import Path
 from app.db import connect, audit
 from app.image_preference import ai
 
-MODEL_ROOT=Path('/Users/gaara/hades/AILocal/ollama-models/preference-classifier')
+MODEL_ROOT=Path('/Users/gaara/hades/AILocal/图像识别/ollama-models/preference-classifier')
 
 
 def digest(path):

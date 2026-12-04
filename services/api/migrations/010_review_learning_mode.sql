@@ -1,0 +1,1 @@
+ALTER TABLE image_moves ADD COLUMN review_learning BOOLEAN NOT NULL DEFAULT TRUE;

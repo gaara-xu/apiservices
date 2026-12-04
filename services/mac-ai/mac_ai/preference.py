@@ -286,7 +286,7 @@ def make_router(preference):
     @router.post('/jobs/{job_id}')
     async def job(job_id: str, request: Request, run_id: str, kind: str,
                   label: str = '', model_version: str = ''):
-        """接收二进制图片并在线程计算回调；仅训练请求互斥，筛查并发接收。"""
+        """接收图片执行学习或筛查；支持派发方在筛查回调网络中断时接收原响应。"""
         try:
             preference.identifier(job_id)
             preference.identifier(run_id)
@@ -302,7 +302,8 @@ def make_router(preference):
             raise HTTPException(429, '同类AI请求正在处理')
         try:
             from starlette.concurrency import run_in_threadpool
-            result = await run_in_threadpool(execute, job_id, run_id, kind, label, model_version, bytes(chunks))
+            fallback = kind == 'screen' and request.headers.get('X-Screen-Result-Fallback') == '1'
+            result = await run_in_threadpool(execute, job_id, run_id, kind, label, model_version, bytes(chunks), fallback)
             return result
         except (ValueError, OSError) as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -311,10 +312,15 @@ def make_router(preference):
         finally:
             if work_lock is not None:work_lock.release()
 
-    def execute(job_id, run_id, kind, label, model_version, content):
-        """执行特征学习或评分，110确认回调成功后才结束本张请求。"""
+    def execute(job_id, run_id, kind, label, model_version, content, fallback):
+        """优先回调；仅在传输失败且派发方支持时，随原响应返回已算出的筛查结果。"""
         result = preference.sample(run_id, job_id, label, content) if kind == 'train' else preference.predict(model_version, content)
-        return send_callback(job_id, run_id, result)
+        try:
+            return send_callback(job_id, run_id, result)
+        except httpx.RequestError:
+            if not fallback:
+                raise
+            return {'job_id':job_id, 'run_id':run_id, 'screen_result':result}
 
     def send_callback(job_id, run_id, result):
         """将提取或复用结果交给110确认，成功后才结束派发。"""

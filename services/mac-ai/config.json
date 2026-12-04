@@ -1,7 +1,7 @@
 {
   "host": "0.0.0.0",
   "port": 8111,
-  "model_path": "/Users/gaara/hades/AILocal/ollama-models/siglip2-so400m-patch14-384",
+  "model_path": "/Users/gaara/hades/AILocal/图像识别/ollama-models/siglip2-so400m-patch14-384",
   "allowed_image_roots": [
     "/Users/gaara/hades/AILocal"
   ],
@@ -9,6 +9,6 @@
   "max_batch_size": 4,
   "max_image_pixels": 40000000,
   "startup_timeout_seconds": 180,
-  "preference_model_path": "/Users/gaara/hades/AILocal/ollama-models/preference-classifier",
+  "preference_model_path": "/Users/gaara/hades/AILocal/图像识别/ollama-models/preference-classifier",
   "callback_base": "http://192.168.3.110:8110"
 }

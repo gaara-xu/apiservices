@@ -354,7 +354,7 @@ def prepare_learning(run):
 
 
 def dispatch(run, job):
-    """归档样本直接恢复数据库特征；其余核对原图并复用或重新提取。"""
+    """派发学习与筛查，筛查回调网络中断时经原响应提交结果并核验完成状态。"""
     settings = config()
     if run['kind']=='train':
         with connect() as conn,conn.cursor() as cur:
@@ -397,10 +397,19 @@ def dispatch(run, job):
                 check_response(response)
                 reused=True
         if not reused:
+            headers = {'Content-Type':'application/octet-stream'}
+            if run['kind'] == 'screen':
+                headers['X-Screen-Result-Fallback'] = '1'
             with path.open('rb') as stream:
                 response = client.post(settings['mac_url']+'/api/v1/preference/jobs/'+job['id'], params=params,
-                                       content=stream, headers={'Content-Type': 'application/octet-stream'})
+                                       content=stream, headers=headers)
                 check_response(response)
+            if run['kind'] == 'screen':
+                payload = response.json()
+                if 'screen_result' in payload:
+                    if payload.get('job_id') != job['id'] or payload.get('run_id') != run['id']:
+                        raise RuntimeError('筛查响应任务编号不匹配')
+                    callback(Callback(job_id=job['id'],run_id=run['id'],result=payload['screen_result']))
     with connect() as conn, conn.cursor() as cur:
         cur.execute('SELECT state FROM image_ai_jobs WHERE id=%s', (job['id'],))
         if cur.fetchone()['state'] != 'completed':

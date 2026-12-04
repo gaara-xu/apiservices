@@ -10,4 +10,4 @@
 
 个人喜好分类器和标注训练尚未实现。模型通过PyTorch直接加载，不依赖Ollama；服务运行强制使用本地权重，禁止在线下载。
 
-`scripts/download_model.py` 是已完成的模型准备工具，日常启动无需运行。当前权重存放在 `/Users/gaara/hades/AILocal/ollama-models/siglip2-so400m-patch14-384`。
+`scripts/download_model.py` 是已完成的模型准备工具，日常启动无需运行。当前权重存放在 `/Users/gaara/hades/AILocal/图像识别/ollama-models/siglip2-so400m-patch14-384`。

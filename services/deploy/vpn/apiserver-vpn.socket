@@ -1,0 +1,8 @@
+[Unit]
+Description=Local apiserver VPN control socket
+[Socket]
+ListenStream=/gaara/APIservicesResource/maintenance/vpn-control.sock
+SocketMode=0600
+Accept=yes
+[Install]
+WantedBy=sockets.target

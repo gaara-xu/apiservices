@@ -1,7 +1,7 @@
 FROM python:3.10-slim-bullseye
-ARG APP_VERSION=0.11.8
+ARG APP_VERSION=0.20.5
 LABEL org.apiserver.managed="true"
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 APP_VERSION=${APP_VERSION} TMPDIR=/resources/tmp
+ENV TZ=Asia/Shanghai PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 APP_VERSION=${APP_VERSION} TMPDIR=/resources/tmp
 WORKDIR /app
 COPY services/api/requirements.lock /app/requirements.lock
 COPY wheelhouse /wheels

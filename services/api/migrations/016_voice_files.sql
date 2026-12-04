@@ -1,0 +1,8 @@
+CREATE TABLE IF NOT EXISTS voice_files (
+ file_id CHAR(64) PRIMARY KEY,
+ voice_id VARCHAR(128) NOT NULL,
+ speech_text TEXT NOT NULL,
+ size_bytes BIGINT UNSIGNED NOT NULL,
+ created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ INDEX(created_at,file_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4

@@ -102,7 +102,7 @@ def start(body: Start):
 
 
 def start_run(kind, request_ids=None):
-    """由手动按钮或人工复核请求建立当前标签快照，不由目录变化自动触发。"""
+    """建立当前任务快照；手动开始筛查时若没有待筛图片，立即标记完成。"""
     settings = config()
     try:
         with httpx.Client(trust_env=False, timeout=10) as client:
@@ -131,7 +131,9 @@ def start_run(kind, request_ids=None):
         run = {'id': str(uuid.uuid4()), 'kind': kind}
         cur.execute("INSERT INTO image_ai_runs(id,kind,state,model_version) VALUES(%s,%s,'running',%s)",
                     (run['id'], run['kind'], model.get('model_version') if kind == 'screen' else None))
-        enqueue(cur, run, roots)
+        added = enqueue(cur, run, roots)
+        if kind == 'screen' and not added:
+            set_state(cur, run['id'], 'completed')
         if request_ids:
             placeholders=','.join(['%s']*len(request_ids))
             cur.execute("UPDATE image_learning_requests SET state='running',run_id=%s,error=NULL WHERE state='pending' AND id IN ("+placeholders+")",(run['id'],)+tuple(request_ids))
@@ -427,7 +429,7 @@ def defer_job(job, error):
 
 
 def finish_or_refill(run):
-    """用本轮成功特征发布模型，异常仅作警告；筛选空队列时补充新增图片。"""
+    """发布学习模型；筛查队列耗尽时最后扫描一次，有新增则继续，否则自然完成。"""
     if run.get('planning'):
         prepare_learning(run)
         return
@@ -462,7 +464,8 @@ def finish_or_refill(run):
         with control_lock() as (conn, cur):
             cur.execute('SELECT state FROM image_ai_runs WHERE id=%s', (run['id'],))
             if cur.fetchone()['state'] == 'running':
-                enqueue(cur, run, service.folder_config())
+                if not enqueue(cur, run, service.folder_config()):
+                    set_state(cur, run['id'], 'completed')
                 conn.commit()
 
 

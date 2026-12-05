@@ -387,6 +387,8 @@ async def voice_events_stream():
     alert_loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue(maxsize=32)
     alert_subscribers.add(queue)
+    from . import dashboard
+    dashboard.ensure_monitor()
 
     async def frames():
         """发送建连标记并持续推送实时提醒，每 15 秒保活。"""
@@ -399,6 +401,7 @@ async def voice_events_stream():
                     yield ': keepalive\n\n'
         finally:
             alert_subscribers.discard(queue)
+            dashboard.maybe_stop_monitor()
 
     return StreamingResponse(
         frames(),

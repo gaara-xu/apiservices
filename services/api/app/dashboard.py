@@ -153,13 +153,28 @@ async def monitor():
         await asyncio.sleep(3)
 
 
+def ensure_monitor():
+    """只要存在看板连接或语音提醒订阅者，就确保加湿器状态监听在运行。"""
+    global worker
+    if worker is None or worker.done():
+        worker = asyncio.create_task(monitor())
+
+
+def maybe_stop_monitor():
+    """仅在看板连接与语音提醒订阅者均为空时，才停止加湿器监听并释放资源。"""
+    global worker, latest
+    from .voice_maintenance import alert_subscribers
+    if not listeners and not alert_subscribers:
+        if worker is not None:
+            worker.cancel()
+        worker = latest = None
+
+
 async def frames():
     """复用主机采样及设备订阅，分别推送两类事件并在断线时释放资源。"""
-    global worker, latest
     changed = asyncio.Event()
     listeners.add(changed)
-    if worker is None:
-        worker = asyncio.create_task(monitor())
+    ensure_monitor()
     if latest is not None:
         changed.set()
     async with aclosing(metric_events()) as metrics:
@@ -182,9 +197,7 @@ async def frames():
             with CancelScope(shield=True):
                 await asyncio.gather(metric, device, return_exceptions=True)
             listeners.discard(changed)
-            if not listeners:
-                worker.cancel()
-                worker = latest = None
+            maybe_stop_monitor()
 
 
 @router.get('/api/v1/dashboard/stream', response_class=StreamingResponse)

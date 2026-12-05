@@ -84,7 +84,7 @@ def source(project,work):
             parts=Path(item.name).parts
             if not parts or '..' in parts or Path(item.name).is_absolute():
                 raise ValueError('归档路径异常')
-            if item.isdir():
+            if item.isdir() or item.issym() or item.islnk():
                 continue
             if not item.isfile() or len(parts)<2:
                 raise ValueError('仅支持普通源码文件')

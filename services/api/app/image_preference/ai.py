@@ -330,8 +330,12 @@ def prepare_learning(run):
             retained=archive_cur.fetchone()
         if retained:
             feature=json.loads(retained['feature']) if isinstance(retained['feature'],str) else retained['feature']
+            retained_res=json.dumps({'label':job['label'],'reused':True,'deferred_retained':True,'content_sha256':feature['content_sha256']})
             with connect() as archive_conn, archive_conn.cursor() as archive_cur:
                 archive_cur.execute("INSERT IGNORE INTO image_learning_plan(job_id,run_id,input_kind,content_sha256) VALUES(%s,%s,'reuse',%s)",(job['id'],run['id'],feature['content_sha256']))
+                archive_cur.execute("UPDATE image_ai_jobs SET state='completed',result=%s,error=NULL WHERE id=%s AND state='pending'",(retained_res,job['id']))
+                if archive_cur.rowcount:
+                    archive_cur.execute('UPDATE image_ai_runs SET processed=processed+1 WHERE id=%s',(run['id'],))
                 archive_conn.commit()
             continue
         kind='changed' if existing else 'new'
@@ -459,22 +463,35 @@ def finish_or_refill(run):
     if run['kind'] == 'train':
         try:
             with connect() as conn, conn.cursor() as cur:
-                cur.execute("SELECT id,label,result FROM image_ai_jobs WHERE run_id=%s AND state='completed' ORDER BY id", (run['id'],))
+                cur.execute("SELECT id,image_id,label,result FROM image_ai_jobs WHERE run_id=%s AND state='completed' ORDER BY id", (run['id'],))
                 rows = cur.fetchall()
-            job_ids = []
-            reuse_list = []
-            for row in rows:
-                res = json.loads(row['result']) if isinstance(row['result'], str) else (row['result'] or {})
-                if res.get('deferred_reuse') and res.get('source_run_id') and res.get('source_job_id'):
-                    reuse_list.append({
-                        'job_id': row['id'],
-                        'source_run_id': res['source_run_id'],
-                        'source_job_id': res['source_job_id'],
-                        'label': row['label'],
-                    })
-                else:
-                    job_ids.append(row['id'])
-            payload = {'job_ids': job_ids, 'reuse': reuse_list} if reuse_list else job_ids
+                retained_ids = []
+                job_ids = []
+                reuse_list = []
+                retained_labels = {}
+                for row in rows:
+                    res = json.loads(row['result']) if isinstance(row['result'], str) else (row['result'] or {})
+                    if res.get('deferred_retained'):
+                        retained_ids.append(row['image_id'])
+                        retained_labels[row['image_id']] = row['label']
+                    elif res.get('deferred_reuse') and res.get('source_run_id') and res.get('source_job_id'):
+                        reuse_list.append({
+                            'job_id': row['id'],
+                            'source_run_id': res['source_run_id'],
+                            'source_job_id': res['source_job_id'],
+                            'label': row['label'],
+                        })
+                    else:
+                        job_ids.append(row['id'])
+                retained_vectors = []
+                if retained_ids:
+                    placeholders = ','.join(['%s'] * len(retained_ids))
+                    cur.execute(f'SELECT image_id,feature FROM image_retained_samples WHERE image_id IN ({placeholders})', retained_ids)
+                    for item in cur.fetchall():
+                        feat = json.loads(item['feature']) if isinstance(item['feature'], str) else item['feature']
+                        if feat and feat.get('embedding'):
+                            retained_vectors.append({'label': retained_labels[item['image_id']], 'embedding': feat['embedding']})
+            payload = {'job_ids': job_ids, 'reuse': reuse_list, 'retained_vectors': retained_vectors} if (reuse_list or retained_vectors) else job_ids
             with httpx.Client(trust_env=False, timeout=180) as client:
                 response = client.post(config()['mac_url']+'/api/v1/preference/finalize/'+run['id'], params={'expected': len(rows)}, json=payload)
                 response.raise_for_status()

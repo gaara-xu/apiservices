@@ -105,8 +105,8 @@ class Preference:
         image = read_model_image(io.BytesIO(content), self.engine.config['max_image_pixels'])
         return self.engine.embed_image(image)
 
-    def finalize(self, run_id, expected, job_ids=None, reuse=None):
-        """仅用110确认成功的最新标签特征训练分类器，支持直接复用历史缓存特征，免除逐张HTTP往返。"""
+    def finalize(self, run_id, expected, job_ids=None, reuse=None, retained_vectors=None):
+        """仅用110确认成功的最新标签特征训练分类器，支持直接复用历史缓存与归档特征，免除逐张HTTP往返。"""
         version = self.identifier(run_id)
         model_file = self.root / (version + '.json')
         if model_file.exists():
@@ -116,6 +116,10 @@ class Preference:
         directory = self.root/'candidates'/version
         paths = [directory/(self.identifier(job)+'.json') for job in job_ids] if job_ids is not None else sorted(directory.glob('*.json'))
         records = [json.loads(path.read_text()) for path in paths if path.exists()]
+        if retained_vectors:
+            for item in retained_vectors:
+                if item.get('embedding') and item.get('label') in ('like', 'notlike'):
+                    records.append({'label': item['label'], 'embedding': item['embedding']})
         if reuse:
             directory.mkdir(parents=True, exist_ok=True)
             for item in reuse:
@@ -136,7 +140,7 @@ class Preference:
                         'content_sha256': src_data.get('content_sha256', ''),
                         'reused': True,
                     })
-        if (not reuse and len(records) != expected) or len(records) < 2:
+        if (not reuse and not retained_vectors and len(records) != expected) or len(records) < 2:
             raise ValueError('学习样本未全部到齐，不能发布模型')
         labels = np.asarray([r['label'] == 'like' for r in records], dtype=np.float32)
         positive = int(labels.sum())
@@ -281,10 +285,12 @@ def make_router(preference):
             if isinstance(body, dict):
                 job_ids = body.get('job_ids') or []
                 reuse = body.get('reuse') or []
+                retained_vectors = body.get('retained_vectors') or []
             else:
                 job_ids = body
                 reuse = None
-            return preference.finalize(run_id, expected, job_ids, reuse)
+                retained_vectors = None
+            return preference.finalize(run_id, expected, job_ids, reuse, retained_vectors)
         except (ValueError, OSError) as exc:
             raise HTTPException(422, str(exc)) from exc
         finally:

@@ -97,7 +97,7 @@ wait_ready apiserver
 SUCCESS=1
 if [[ -n "$OLD_IMAGE" ]]; then
     docker rm "$BACKUP"
-    docker image rm "$OLD_IMAGE"
+    docker image rm "$OLD_IMAGE" || true
 fi
 # 仅删除当前版本明确命名的临时部署包，不扫描或删除其他业务文件。
 rm -f "$RESOURCE_DIR/apiserver-$VERSION.tar.gz"

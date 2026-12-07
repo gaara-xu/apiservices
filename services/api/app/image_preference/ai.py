@@ -74,18 +74,18 @@ def set_state(cur, run_id, state, error=None):
 
 
 def enqueue(cur, run, roots):
-    """建立人工标签快照，包含已清理原图但保留特征的样本，不包含AI预测标签。"""
-    keys = ['good', 'like', 'notlike'] if run['kind'] == 'train' else ['all']
+    """建立人工标签快照，包含已清理原图但保留特征的样本及独立很不喜欢目录，不包含纯筛选普通淘汰图片。"""
+    keys = ['good', 'like', 'notlike', 'very_notlike'] if run['kind'] == 'train' else ['all']
     clause = ' OR '.join('(i.folder=%s AND i.root_path=%s AND i.state=%s)' for _ in keys)
     params = tuple(v for key in keys for v in (key, str(roots[key]), service.STATES[key]))
     filter_exclude = ''
     if run['kind']=='train':
         clause += " OR (i.state='archived' AND EXISTS (SELECT 1 FROM image_retained_samples a WHERE a.image_id=i.id))"
-        filter_exclude = (" AND NOT EXISTS ("
+        filter_exclude = (" AND (i.folder='very_notlike' OR NOT EXISTS ("
                           "SELECT 1 FROM image_moves m WHERE m.image_id=i.id AND m.state='completed' AND m.review_learning=0 "
-                          "AND m.created_at=(SELECT MAX(m2.created_at) FROM image_moves m2 WHERE m2.image_id=i.id AND m2.state='completed'))")
+                          "AND m.created_at=(SELECT MAX(m2.created_at) FROM image_moves m2 WHERE m2.image_id=i.id AND m2.state='completed')))")
     cur.execute("INSERT INTO image_ai_jobs(id,run_id,image_id,label,size_bytes,mtime_ns) "
-                "SELECT UUID(),%s,i.id,IF(i.folder='notlike','notlike','like'),i.size_bytes,i.mtime_ns FROM image_items i "
+                "SELECT UUID(),%s,i.id,IF(i.folder IN ('notlike','very_notlike'),'notlike','like'),i.size_bytes,i.mtime_ns FROM image_items i "
                 "WHERE (" + clause + ")" + filter_exclude + " AND NOT EXISTS (SELECT 1 FROM image_ai_jobs j WHERE j.run_id=%s AND j.image_id=i.id)",
                 (run['id'],) + params + (run['id'],))
     added = cur.rowcount
@@ -119,14 +119,14 @@ def start_run(kind, request_ids=None):
     if kind == 'screen' and not model.get('trained'):
         raise HTTPException(409, '请先完成一次喜欢/不喜欢学习')
     if not request_ids:
-        service.scan(['good','like','notlike'] if kind=='train' else None)
+        service.scan(['good','like','notlike','very_notlike'] if kind=='train' else None)
     roots=service.folder_config()
     if kind=='train':
         counts=service.stats()
         with connect() as archive_conn, archive_conn.cursor() as archive_cur:
             archive_cur.execute('SELECT COUNT(*) AS amount FROM image_retained_samples')
             retained_count=archive_cur.fetchone()['amount']
-        if counts['good']+counts['like']==0 or counts['notlike']+retained_count==0:
+        if counts['good']+counts['like']==0 or counts['notlike']+counts.get('very_notlike',0)+retained_count==0:
             raise HTTPException(409,'学习需要至少一张喜欢和一张不喜欢的人工样本')
     with control_lock() as (conn, cur):
         cur.execute("SELECT id FROM image_ai_runs WHERE kind=%s AND state IN ('running','stopping','finalizing','paused_for_learning')",(kind,))

@@ -15,7 +15,7 @@ router = APIRouter(prefix='/api/v1/image-preference', tags=['图像人工分类'
 
 class Decision(BaseModel):
     mode: Literal["review", "filter"] = "review"
-    decision: Literal['like','notlike']
+    decision: Literal['like','notlike','very_notlike']
 
 
 @router.post('/scan')

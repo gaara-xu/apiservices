@@ -9,17 +9,21 @@ from ..db import connect, audit
 from .files import EXTENSIONS, safe_path, location_key, choose_destination, perform_move
 
 SERVICE = 'image-preference'
-STATES = {'all':'pending', 'good':'good', 'like':'like', 'notlike':'notlike', 'ai_like':'ai_like', 'ai_notlike':'ai_notlike'}
+STATES = {'all':'pending', 'good':'good', 'like':'like', 'notlike':'notlike', 'very_notlike':'very_notlike', 'ai_like':'ai_like', 'ai_notlike':'ai_notlike'}
 
 
 def folder_config():
-    """从MySQL读取人工与AI复核目录配置，并确认存在且相互独立。"""
+    """从MySQL读取人工与AI复核目录配置，自动补齐并创建 veryNotlikeImages 独立目录。"""
     with connect() as conn, conn.cursor() as cur:
         cur.execute('SELECT value FROM service_settings WHERE service=%s AND setting_key=%s', (SERVICE, 'folders'))
         row = cur.fetchone()
     if not row:
         raise HTTPException(503, '尚未配置图片目录')
     values = json.loads(row['value']) if isinstance(row['value'], str) else row['value']
+    if 'very_notlike' not in values:
+        vdir = Path(values['notlike']).resolve().parent / 'veryNotlikeImages'
+        vdir.mkdir(parents=True, exist_ok=True)
+        values = dict(values, very_notlike=str(vdir))
     roots = {key: Path(values[key]).resolve() for key in STATES}
     for key, root in roots.items():
         if not root.is_dir():
@@ -211,7 +215,7 @@ def decide(image_id, decision, ai=False, review_learning=True):
                 raise HTTPException(404, '图片不存在')
             if row['state'] == decision:
                 return {'image':public_item(row), 'already_applied':True}
-            allowed = ('all',) if ai else ('all', 'ai_like', 'ai_notlike', 'like', 'notlike')
+            allowed = ('all',) if ai else ('all', 'ai_like', 'ai_notlike', 'like', 'notlike', 'very_notlike')
             if row['folder'] not in allowed or row['state'] != STATES[row['folder']]:
                 raise HTTPException(409, '图片已处理或处于异常状态，请刷新')
             try:

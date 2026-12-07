@@ -351,6 +351,18 @@ def prepare_learning(run):
         with connect() as conn,conn.cursor() as cur:
             cur.execute('INSERT IGNORE INTO image_learning_plan(job_id,run_id,input_kind,content_sha256,reuse_run_id,reuse_job_id,error) VALUES(%s,%s,%s,%s,%s,%s,%s)',
                         (job['id'],run['id'],kind,checksum,previous['run_id'] if previous else None,previous['id'] if previous else None,error))
+            if kind == 'reuse' and previous:
+                reuse_result = json.dumps({
+                    'label': job['label'],
+                    'reused': True,
+                    'deferred_reuse': True,
+                    'content_sha256': checksum,
+                    'source_run_id': previous['run_id'],
+                    'source_job_id': previous['id'],
+                })
+                cur.execute("UPDATE image_ai_jobs SET state='completed',result=%s,error=NULL WHERE id=%s AND state='pending'", (reuse_result, job['id']))
+                if cur.rowcount:
+                    cur.execute('UPDATE image_ai_runs SET processed=processed+1,reused=reused+1 WHERE id=%s', (run['id'],))
             conn.commit()
     with connect() as conn,conn.cursor() as cur:
         cur.execute('SELECT input_kind,COUNT(*) AS amount FROM image_learning_plan WHERE run_id=%s GROUP BY input_kind',(run['id'],))
@@ -440,10 +452,24 @@ def finish_or_refill(run):
     if run['kind'] == 'train':
         try:
             with connect() as conn, conn.cursor() as cur:
-                cur.execute("SELECT id FROM image_ai_jobs WHERE run_id=%s AND state='completed' ORDER BY id", (run['id'],))
-                successful = [row['id'] for row in cur.fetchall()]
+                cur.execute("SELECT id,label,result FROM image_ai_jobs WHERE run_id=%s AND state='completed' ORDER BY id", (run['id'],))
+                rows = cur.fetchall()
+            job_ids = []
+            reuse_list = []
+            for row in rows:
+                res = json.loads(row['result']) if isinstance(row['result'], str) else (row['result'] or {})
+                if res.get('deferred_reuse') and res.get('source_run_id') and res.get('source_job_id'):
+                    reuse_list.append({
+                        'job_id': row['id'],
+                        'source_run_id': res['source_run_id'],
+                        'source_job_id': res['source_job_id'],
+                        'label': row['label'],
+                    })
+                else:
+                    job_ids.append(row['id'])
+            payload = {'job_ids': job_ids, 'reuse': reuse_list} if reuse_list else job_ids
             with httpx.Client(trust_env=False, timeout=180) as client:
-                response = client.post(config()['mac_url']+'/api/v1/preference/finalize/'+run['id'], params={'expected': len(successful)}, json=successful)
+                response = client.post(config()['mac_url']+'/api/v1/preference/finalize/'+run['id'], params={'expected': len(rows)}, json=payload)
                 response.raise_for_status()
                 model = response.json()
             with control_lock() as (conn, cur):

@@ -105,8 +105,8 @@ class Preference:
         image = read_model_image(io.BytesIO(content), self.engine.config['max_image_pixels'])
         return self.engine.embed_image(image)
 
-    def finalize(self, run_id, expected, job_ids=None):
-        """仅用110确认成功的最新标签特征训练分类器，异常样本不阻断有效样本。"""
+    def finalize(self, run_id, expected, job_ids=None, reuse=None):
+        """仅用110确认成功的最新标签特征训练分类器，支持直接复用历史缓存特征，免除逐张HTTP往返。"""
         version = self.identifier(run_id)
         model_file = self.root / (version + '.json')
         if model_file.exists():
@@ -115,8 +115,28 @@ class Preference:
             return metadata
         directory = self.root/'candidates'/version
         paths = [directory/(self.identifier(job)+'.json') for job in job_ids] if job_ids is not None else sorted(directory.glob('*.json'))
-        records = [json.loads(path.read_text()) for path in paths]
-        if len(records) != expected or expected < 2:
+        records = [json.loads(path.read_text()) for path in paths if path.exists()]
+        if reuse:
+            directory.mkdir(parents=True, exist_ok=True)
+            for item in reuse:
+                src_run = self.identifier(item['source_run_id'])
+                src_job = self.identifier(item['source_job_id'])
+                src_path = self.root/'candidates'/src_run/(src_job+'.json')
+                if not src_path.exists():
+                    continue
+                src_data = json.loads(src_path.read_text())
+                rec = {'label': item['label'], 'embedding': src_data['embedding']}
+                records.append(rec)
+                dst_job = self.identifier(item['job_id'])
+                dst_path = directory/(dst_job+'.json')
+                if not dst_path.exists():
+                    self.atomic_json(dst_path, {
+                        'job_id': dst_job, 'run_id': version, 'label': item['label'],
+                        'embedding': src_data['embedding'],
+                        'content_sha256': src_data.get('content_sha256', ''),
+                        'reused': True,
+                    })
+        if (not reuse and len(records) != expected) or len(records) < 2:
             raise ValueError('学习样本未全部到齐，不能发布模型')
         labels = np.asarray([r['label'] == 'like' for r in records], dtype=np.float32)
         positive = int(labels.sum())
@@ -253,12 +273,18 @@ def make_router(preference):
         return preference.status()
 
     @router.post('/finalize/{run_id}')
-    def finalize(run_id: str, expected: int, job_ids: list[str] | None = Body(default=None)):
-        """按110成功样本清单拟合并发布模型，忽略未确认候选，重复调用返回同版本。"""
+    def finalize(run_id: str, expected: int, body: list[str] | dict | None = Body(default=None)):
+        """按110成功样本清单拟合并发布模型，兼容旧数组清单与新版含批量复用的字典请求体。"""
         if not preference.lock.acquire(blocking=False):
             raise HTTPException(429, 'AI正在计算')
         try:
-            return preference.finalize(run_id, expected, job_ids)
+            if isinstance(body, dict):
+                job_ids = body.get('job_ids') or []
+                reuse = body.get('reuse') or []
+            else:
+                job_ids = body
+                reuse = None
+            return preference.finalize(run_id, expected, job_ids, reuse)
         except (ValueError, OSError) as exc:
             raise HTTPException(422, str(exc)) from exc
         finally:

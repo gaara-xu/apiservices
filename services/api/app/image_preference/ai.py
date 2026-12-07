@@ -78,11 +78,15 @@ def enqueue(cur, run, roots):
     keys = ['good', 'like', 'notlike'] if run['kind'] == 'train' else ['all']
     clause = ' OR '.join('(i.folder=%s AND i.root_path=%s AND i.state=%s)' for _ in keys)
     params = tuple(v for key in keys for v in (key, str(roots[key]), service.STATES[key]))
+    filter_exclude = ''
     if run['kind']=='train':
         clause += " OR (i.state='archived' AND EXISTS (SELECT 1 FROM image_retained_samples a WHERE a.image_id=i.id))"
+        filter_exclude = (" AND NOT EXISTS ("
+                          "SELECT 1 FROM image_moves m WHERE m.image_id=i.id AND m.state='completed' AND m.review_learning=0 "
+                          "AND m.created_at=(SELECT MAX(m2.created_at) FROM image_moves m2 WHERE m2.image_id=i.id AND m2.state='completed'))")
     cur.execute("INSERT INTO image_ai_jobs(id,run_id,image_id,label,size_bytes,mtime_ns) "
                 "SELECT UUID(),%s,i.id,IF(i.folder='notlike','notlike','like'),i.size_bytes,i.mtime_ns FROM image_items i "
-                "WHERE (" + clause + ") AND NOT EXISTS (SELECT 1 FROM image_ai_jobs j WHERE j.run_id=%s AND j.image_id=i.id)",
+                "WHERE (" + clause + ")" + filter_exclude + " AND NOT EXISTS (SELECT 1 FROM image_ai_jobs j WHERE j.run_id=%s AND j.image_id=i.id)",
                 (run['id'],) + params + (run['id'],))
     added = cur.rowcount
     cur.execute('UPDATE image_ai_runs SET total=total+%s WHERE id=%s', (added, run['id']))

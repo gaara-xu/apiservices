@@ -322,8 +322,9 @@ def prepare_learning(run):
         with connect() as conn,conn.cursor() as cur:
             cur.execute('SELECT state FROM image_ai_runs WHERE id=%s',(run['id'],))
             if cur.fetchone()['state']!='running':return
-            cur.execute("SELECT j.id FROM image_ai_jobs j JOIN image_ai_runs r ON r.id=j.run_id WHERE j.image_id=%s AND j.state='completed' AND r.kind='train' AND j.run_id<>%s LIMIT 1",(job['image_id'],run['id']))
-            existing=cur.fetchone() is not None
+            cur.execute("SELECT j.id,j.run_id,j.size_bytes,j.mtime_ns,j.result FROM image_ai_jobs j JOIN image_ai_runs r ON r.id=j.run_id WHERE j.image_id=%s AND j.state='completed' AND r.kind='train' AND j.run_id<>%s ORDER BY j.updated_at DESC LIMIT 1",(job['image_id'],run['id']))
+            prev_row=cur.fetchone()
+            existing=prev_row is not None
         with connect() as archive_conn, archive_conn.cursor() as archive_cur:
             archive_cur.execute('SELECT feature FROM image_retained_samples WHERE image_id=%s',(job['image_id'],))
             retained=archive_cur.fetchone()
@@ -335,19 +336,25 @@ def prepare_learning(run):
             continue
         kind='changed' if existing else 'new'
         checksum=None;previous=None;error=None
-        try:
-            path=service.image_path(job['image_id'])
-            stat=path.stat()
-            if (stat.st_size,stat.st_mtime_ns)!=(job['size_bytes'],job['mtime_ns']):
-                raise ValueError('图片在目录检查后发生变化')
-            digest=hashlib.sha256()
-            with path.open('rb') as stream:
-                for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
-            checksum=digest.hexdigest()
-            previous=cached_feature(job,checksum)
-            if previous:kind='reuse'
-        except (OSError,ValueError,HTTPException) as exc:
-            error=str(exc)
+        if prev_row and (prev_row['size_bytes'],prev_row['mtime_ns'])==(job['size_bytes'],job['mtime_ns']):
+            prev_res=json.loads(prev_row['result']) if isinstance(prev_row['result'],str) else (prev_row['result'] or {})
+            checksum=prev_res.get('content_sha256')
+            previous=prev_row
+            kind='reuse'
+        else:
+            try:
+                path=service.image_path(job['image_id'])
+                stat=path.stat()
+                if (stat.st_size,stat.st_mtime_ns)!=(job['size_bytes'],job['mtime_ns']):
+                    raise ValueError('图片在目录检查后发生变化')
+                digest=hashlib.sha256()
+                with path.open('rb') as stream:
+                    for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
+                checksum=digest.hexdigest()
+                previous=cached_feature(job,checksum)
+                if previous:kind='reuse'
+            except (OSError,ValueError,HTTPException) as exc:
+                error=str(exc)
         with connect() as conn,conn.cursor() as cur:
             cur.execute('INSERT IGNORE INTO image_learning_plan(job_id,run_id,input_kind,content_sha256,reuse_run_id,reuse_job_id,error) VALUES(%s,%s,%s,%s,%s,%s,%s)',
                         (job['id'],run['id'],kind,checksum,previous['run_id'] if previous else None,previous['id'] if previous else None,error))

@@ -369,7 +369,7 @@ def prepare_learning(run):
                 })
                 cur.execute("UPDATE image_ai_jobs SET state='completed',result=%s,error=NULL WHERE id=%s AND state='pending'", (reuse_result, job['id']))
                 if cur.rowcount:
-                    cur.execute('UPDATE image_ai_runs SET processed=processed+1,reused=reused+1 WHERE id=%s', (run['id'],))
+                    cur.execute('UPDATE image_ai_runs SET processed=processed+1 WHERE id=%s', (run['id'],))
             conn.commit()
     with connect() as conn,conn.cursor() as cur:
         cur.execute('SELECT input_kind,COUNT(*) AS amount FROM image_learning_plan WHERE run_id=%s GROUP BY input_kind',(run['id'],))

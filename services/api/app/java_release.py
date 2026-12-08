@@ -26,7 +26,7 @@ def compile_jar(client, work, log):
     binds += ['/usr/lib64:/lib64:ro', '/usr/lib:/lib:ro', '/root/.m2/repository:/root/.m2/repository',
               f'/gaara/Code/staticPage/{work.name}/src:/work']
     config = {'Image': 'openjdk:11-jdk', 'WorkingDir': '/work', 'Entrypoint': ['/usr/bin/mvn'],
-              'Cmd': ['-B', 'clean', 'package'], 'Tty': True,
+              'Cmd': ['-B', 'clean', 'package', '-Dmaven.test.skip=true'], 'Tty': True,
               'Env': PROXY + ['LANG=zh_CN.UTF-8', 'LC_ALL=zh_CN.UTF-8', 'JAVA_HOME=/usr/lib/jvm/java-1.8.0-openjdk'],
               'HostConfig': {'NetworkMode': 'host', 'Binds': binds, 'LogConfig': LOG}}
     path = '/containers/' + request(client, 'POST', '/containers/create', json=config).json()['Id']

@@ -7,8 +7,11 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageFile, ImageOps, UnidentifiedImageError
 from . import service
+
+Image.MAX_IMAGE_PIXELS = None
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 router = APIRouter(prefix='/api/v1/image-preference', tags=['图像人工分类'])
 
@@ -44,19 +47,19 @@ def content(image_id: str):
 
 @router.get('/images/{image_id}/preview')
 def preview(image_id: str):
-    """生成适合网页显示的JPEG预览，保留原图文件，不写缩略图缓存。"""
+    """生成适合网页显示的JPEG预览，自动适配超大或截断图片，解码失败时回退原图。"""
     path = service.image_path(image_id)
     try:
         with Image.open(path) as image:
-            if image.width * image.height > 60000000:
-                raise ValueError('图片超过6000万像素，请通过原图接口查看')
+            if image.format == 'JPEG' and image.width * image.height > 16000000:
+                image.draft('RGB', (1800, 1800))
             image = ImageOps.exif_transpose(image)
             image.thumbnail((1800,1800))
             output = io.BytesIO()
             image.convert('RGB').save(output, format='JPEG', quality=88)
         return Response(output.getvalue(), media_type='image/jpeg', headers={'Cache-Control':'no-store'})
-    except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
-        raise HTTPException(422, '预览生成失败：'+str(exc)) from exc
+    except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError):
+        return FileResponse(path, headers={'Cache-Control':'no-store'})
 
 
 @router.post('/images/{image_id}/decision')

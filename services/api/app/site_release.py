@@ -236,9 +236,31 @@ def finish_job(job_id, project, state):
         )
 
 
+async def cleanup_old_apiserver_images():
+    """新容器启动后等待旧自部署辅助容器退出，自动清理所有非当前版本的旧 apiserver 镜像。"""
+    await asyncio.sleep(10)
+    try:
+        transport = httpx.AsyncHTTPTransport(uds='/var/run/docker.sock')
+        async with httpx.AsyncClient(transport=transport, base_url='http://docker', trust_env=False, timeout=30) as client:
+            info = await client.get('/containers/apiserver/json')
+            if info.status_code != 200:
+                return
+            current_image = info.json().get('Config', {}).get('Image', '')
+            imgs = await client.get('/images/json')
+            if imgs.status_code != 200:
+                return
+            for item in imgs.json():
+                for tag in (item.get('RepoTags') or []):
+                    if tag.startswith('apiserver:') and tag != current_image:
+                        await client.delete(f'/images/{tag}')
+    except Exception:
+        logging.exception('清理旧 apiserver 镜像失败')
+
+
 async def consume():
-    """串行处理任务，启动时释放因进程中断而遗留的运行状态。"""
+    """串行处理任务，启动时释放因进程中断而遗留的运行状态并清理旧镜像。"""
     await asyncio.to_thread(recover_jobs)
+    asyncio.create_task(cleanup_old_apiserver_images())
     while True:
         try:
             row=await asyncio.to_thread(claim)

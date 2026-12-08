@@ -115,8 +115,9 @@ def release(work, job, revision):
             request(client,'DELETE',f'/containers/{old_id}')
             previous = client.get(f"/images/{old['Image']}/json")
             if previous.is_success and not previous.json().get('RepoTags'):
-                cleanup = client.delete(f"/images/{old['Image']}",params={'noprune':1})
+                cleanup = client.delete(f"/images/{old['Image']}")
                 if cleanup.is_error:
                     log('旧镜像仍被引用，已保留')
         finally:
-            request(client,'DELETE',f'/images/{tag}',params={'noprune':1})
+            client.delete(f'/images/{tag}')
+            client.post('/images/prune', params={'filters': json.dumps({'dangling': ['true']})})

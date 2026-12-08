@@ -5,7 +5,7 @@ from ..db import connect
 from ..background import submit
 from . import service
 router=APIRouter(prefix='/api/v1/image-preference/resources',tags=['资源管理'])
-LABELS={'all':'全部图片','good':'初始喜欢样本','like':'喜欢图片','notlike':'不喜欢图片','ai_like':'AI喜欢 · 未复核','ai_notlike':'AI不喜欢 · 未复核'}
+LABELS={'all':'全部图片','good':'初始喜欢样本','like':'喜欢图片','notlike':'不喜欢图片','very_notlike':'很不喜欢图片','ai_like':'AI喜欢 · 未复核','ai_notlike':'AI不喜欢 · 未复核'}
 
 @router.get('')
 def folders():
@@ -14,7 +14,7 @@ def folders():
     with connect() as conn,conn.cursor() as cur:
         for key,root in roots.items():
             cur.execute('SELECT COUNT(*) AS amount FROM image_items WHERE folder=%s AND root_path=%s AND state=%s',(key,str(root),service.STATES[key]))
-            result.append({'key':key,'name':root.name,'label':LABELS[key],'count':cur.fetchone()['amount']})
+            result.append({'key':key,'name':root.name,'label':LABELS.get(key,key),'count':cur.fetchone()['amount']})
     return {'folders':result}
 
 @router.post('/{folder}/clear',status_code=202)

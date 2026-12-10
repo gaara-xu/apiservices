@@ -34,9 +34,9 @@ EXTERNAL = {
 def render(title, address, spec, external):
     """按调用对象列出服务接口、用途与调用方法。"""
     rows=[]
-    grouped={'定时任务':[], '服务维护':[], 'Docker 管理':[], '语音服务':[]}
+    grouped={'定时任务':[], '服务维护':[], 'Docker 管理':[], '语音服务':[], '接口统计':[]}
     for path, methods in spec['paths'].items():
-        if (title == '110 服务' and path.startswith('/voice/') and path != '/voice/registration' or path in EXTERNAL[title] or path.startswith(('/api/v1/agent-chat/', '/task/', '/deploy/', '/docker/'))) != external:
+        if (title == '110 服务' and path.startswith('/voice/') and path != '/voice/registration' or path in EXTERNAL[title] or path.startswith(('/api/v1/agent-chat/', '/task/', '/deploy/', '/docker/', '/stats/api/'))) != external:
             continue
         for method, op in methods.items():
             fields=[]
@@ -47,7 +47,7 @@ def render(title, address, spec, external):
                 fields.append(mime+'  '+describe(body['schema'],spec))
             if path.endswith('/upload') or path.endswith('/jobs/{job_id}') and method=='post' and title=='Mac AI':
                 fields.append('application/octet-stream · 请求体为图片原始字节')
-            target = grouped['语音服务'] if path.startswith('/voice/') else grouped['定时任务'] if path.startswith('/task/') else grouped['服务维护'] if path.startswith('/deploy/') else grouped['Docker 管理'] if path.startswith('/docker/') else rows
+            target = grouped['语音服务'] if path.startswith('/voice/') else grouped['接口统计'] if path.startswith('/stats/api/') else grouped['定时任务'] if path.startswith('/task/') else grouped['服务维护'] if path.startswith('/deploy/') else grouped['Docker 管理'] if path.startswith('/docker/') else rows
             target.append('<details><summary><b>'+method.upper()+'</b> <code>'+escape(path)+'</code></summary><p>'+escape(op.get('description') or op['summary'])+'</p><pre>'+escape('\n'.join(fields) or '直接请求，无需参数。')+'</pre></details>')
     if external and title == '110 服务':
         rows.append('<details><summary><b>WS</b> <code>/api/v1/agent-chat/rooms/{room_id}/bridge</code></summary><p>Mac 每群一个连接。收到 task 时按 id 去重执行，断线重连会收到原任务；收到 stop 时先终止对应任务。完成或确认停止后发送 {"type":"done","id":任务ID,"text":"回复"}，收到 ack 后结束。回复中可 @ 另一智能体，最多执行三跳。</p></details>')

@@ -67,6 +67,9 @@ from .docker_manage import router as docker_router
 app.include_router(docker_router)
 from .voice_maintenance import router as voice_maintenance_router
 app.include_router(voice_maintenance_router)
+from .api_stats import api_visit_middleware, router as api_stats_router
+app.middleware('http')(api_visit_middleware)
+app.include_router(api_stats_router)
 app.include_router(task_scheduler.router)
 app.include_router(metrics_router)
 app.include_router(vpn_router)

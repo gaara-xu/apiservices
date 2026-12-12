@@ -118,7 +118,7 @@ async def change(action, node=None):
                 cfg = json.loads(before.read_bytes())
             node['tag'] = cfg['outbounds'][0].get('tag','proxy')
             cfg['outbounds'][0] = node
-        if not {1080,1087}.issubset({i.get('port') for i in cfg.get('inbounds',[])}):
+        if not {'1080','1087'}.issubset({str(i.get('port','')).strip() for i in cfg.get('inbounds',[])}):
             raise HTTPException(409,'原配置缺少 1080 或 1087 入口')
         data = json.dumps(cfg).encode()
         with tempfile.NamedTemporaryFile(suffix='.json') as f:

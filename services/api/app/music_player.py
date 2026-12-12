@@ -1,0 +1,1484 @@
+"""110 音乐播放器后端：46 免登录多源流式搜歌、Range 音频代理、纯音频上传、歌单与模糊搜索。"""
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import threading
+import time
+from typing import Any
+from urllib.parse import quote
+import uuid
+
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+import httpx
+from pydantic import BaseModel, Field
+
+from .db import connect
+from .music_fuzzy import (
+    build_track_index_fields,
+    fuzzy_search_tracks,
+    online_fetch_lyric,
+    online_lyric_lookup,
+)
+from .music_sources import (
+    AUDIO_EXTS,
+    DEFAULT_SOURCE_IDS,
+    EXT_TO_MIME,
+    LOSSLESS_EXTS,
+    MAX_SOURCES_PER_SEARCH,
+    MUSIC_SOURCES,
+    PER_SOURCE_TIMEOUT,
+    SOURCE_GROUPS,
+    SOURCE_MAP,
+    VIDEO_EXTS,
+    build_isolated_client,
+    httpx_proxy_for_region,
+    is_allowed_audio_ext,
+)
+
+try:
+    from mutagen import File as MutagenFile
+except Exception:  # pragma: no cover - 缺少 mutagen 时回退文件名解析
+    MutagenFile = None
+
+router = APIRouter(tags=['音乐服务'])
+
+STATIC_MUSIC_DIR = Path(__file__).parent / 'static' / 'music'
+STATIC_ALLOWED_FILES = {'style.css': 'text/css; charset=utf-8', 'app.js': 'application/javascript; charset=utf-8'}
+BEIJING_TZ = timezone(timedelta(hours=8))
+_INVALID_FS_CHARS_RE = re.compile(r'[\x00-\x1f\\/:*?"<>|]')
+
+
+def mp3_dir() -> Path:
+    """返回纯净歌曲与歌词存放目录（默认 /resources/mp3，严格只放音频与 .lrc）。"""
+    return Path(os.getenv('MUSIC_MP3_DIR', '/resources/mp3'))
+
+
+def state_dir() -> Path:
+    """返回音乐模块的非音频状态目录（默认 /resources/source/music，归于 source）。"""
+    return Path(os.getenv('MUSIC_STATE_DIR', '/resources/source/music'))
+
+
+def tmp_dir() -> Path:
+    """返回下载与上传临时 .part 目录（位于 source 下，绝不污染 mp3/）。"""
+    return state_dir() / 'tmp'
+
+
+def work_dir() -> Path:
+    """返回 musicdl 内部运行工作目录（位于 source 下，绝不污染 mp3/）。"""
+    return state_dir() / 'work'
+
+
+def manifest_path() -> Path:
+    """返回曲库与歌单平铺结构 JSON 快照文件路径（位于 source/music/library.json）。"""
+    return state_dir() / 'library.json'
+
+
+def _hash_rel_path(rel_path: str) -> str:
+    """计算相对路径的 SHA-256 摘要，用作 MySQL 唯一索引键。"""
+    return hashlib.sha256(rel_path.encode('utf-8')).hexdigest()
+
+
+def validate_flat_filename(raw_name: str) -> str:
+    """校验平铺上传文件名合法性，拒绝路径穿越并尽量保持用户原始文件名不变。"""
+    text = str(raw_name or '').strip()
+    if not text:
+        raise HTTPException(422, '文件名不能为空')
+    # 兼容 Windows 与 Unix 浏览器传来的文件夹相对路径，仅取末段文件名
+    leaf = text.replace('\\', '/').split('/')[-1].strip()
+    if not leaf or leaf in ('.', '..'):
+        raise HTTPException(422, '文件名无效')
+    if any(ord(ch) < 32 for ch in leaf) or '/' in leaf or '\\' in leaf:
+        raise HTTPException(422, '文件名包含非法控制或路径字符')
+    if len(leaf.encode('utf-8')) > 240:
+        raise HTTPException(422, '文件名过长')
+    return leaf
+
+
+def _safe_download_stem(text: str) -> str:
+    """清洗在线歌曲标题/歌手用于构造安全文件名，保留中文与常见符号。"""
+    cleaned = _INVALID_FS_CHARS_RE.sub('_', (text or '').strip()).strip(' .')
+    return cleaned[:100] or 'track'
+
+
+def resolve_mp3_path(rel_path: str) -> Path:
+    """将数据库记录的相对路径安全解析至 /resources/mp3 内部，防止路径穿越。"""
+    root = mp3_dir().resolve()
+    target = (root / rel_path).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        raise HTTPException(400, '非法的文件路径') from None
+    return target
+
+
+def _parse_filename_meta(filename: str) -> tuple[str, str]:
+    """当音频缺少 ID3/FLAC 标签时，按原始文件名优雅推导 (歌名, 歌手)，不修改文件名。"""
+    stem = Path(filename).stem.strip()
+    if ' - ' in stem:
+        left, right = stem.split(' - ', 1)
+        return left.strip() or stem, right.strip()
+    return stem or '未知曲目', ''
+
+
+def _read_lrc_text_file(lrc_path: Path) -> str:
+    """以多种常见中文编码兼容读取本地 .lrc 歌词文件。"""
+    if not lrc_path.is_file():
+        return ''
+    raw = lrc_path.read_bytes()
+    for enc in ('utf-8-sig', 'utf-8', 'gb18030', 'gbk', 'utf-16'):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode('utf-8', errors='replace')
+
+
+def extract_audio_metadata(file_path: Path, rel_path: str) -> dict[str, Any]:
+    """用 mutagen 读取音频时长、标签与内嵌歌词，缺失字段优雅回退文件名。"""
+    fallback_title, fallback_artist = _parse_filename_meta(file_path.name)
+    title = fallback_title
+    artist = fallback_artist
+    album = ''
+    duration_sec: float | None = None
+    embedded_lyric = ''
+
+    if MutagenFile is not None:
+        try:
+            audio = MutagenFile(str(file_path))
+            if audio is not None:
+                info = getattr(audio, 'info', None)
+                length = getattr(info, 'length', None)
+                if isinstance(length, (int, float)) and length > 0:
+                    duration_sec = round(float(length), 2)
+                tags = getattr(audio, 'tags', None)
+                if tags:
+                    def first_tag(*keys: str) -> str:
+                        for k in keys:
+                            val = tags.get(k)
+                            if val is None:
+                                continue
+                            if isinstance(val, (list, tuple)) and val:
+                                text = str(val[0]).strip()
+                            else:
+                                text = str(val).strip()
+                            if text:
+                                return text
+                        return ''
+
+                    t_val = first_tag('TIT2', 'title', 'TITLE', '\xa9nam')
+                    a_val = first_tag('TPE1', 'artist', 'ARTIST', '\xa9ART')
+                    al_val = first_tag('TALB', 'album', 'ALBUM', '\xa9alb')
+                    if t_val:
+                        title = t_val[:250]
+                    if a_val:
+                        artist = a_val[:250]
+                    if al_val:
+                        album = al_val[:250]
+
+                    # 提取内嵌歌词（MP3 USLT / FLAC LYRICS / M4A ©lyr）
+                    for k, v in tags.items():
+                        kl = str(k).lower()
+                        if kl.startswith('uslt') or kl in ('lyrics', 'unsyncedlyrics', '\xa9lyr'):
+                            text_attr = getattr(v, 'text', None)
+                            if isinstance(text_attr, str) and text_attr.strip():
+                                embedded_lyric = text_attr.strip()
+                                break
+                            if isinstance(v, (list, tuple)) and v and str(v[0]).strip():
+                                embedded_lyric = str(v[0]).strip()
+                                break
+                            if isinstance(v, str) and v.strip():
+                                embedded_lyric = v.strip()
+                                break
+        except Exception:
+            logging.debug('读取音频标签失败，回退文件名: %s', rel_path)
+
+    # 优先读取同目录同名 .lrc 歌词文件
+    lrc_candidate = file_path.with_suffix('.lrc')
+    lyric_rel_path: str | None = None
+    lrc_content = ''
+    if lrc_candidate.is_file():
+        lyric_rel_path = Path(rel_path).with_suffix('.lrc').as_posix()
+        lrc_content = _read_lrc_text_file(lrc_candidate)
+    elif embedded_lyric:
+        lrc_content = embedded_lyric
+
+    stat = file_path.stat()
+    ext = file_path.suffix.lstrip('.').lower()
+    return {
+        'rel_path': rel_path,
+        'lyric_rel_path': lyric_rel_path,
+        'title': title,
+        'artist': artist,
+        'album': album,
+        'ext': ext,
+        'size_bytes': stat.st_size,
+        'duration_sec': duration_sec,
+        'file_mtime_ns': stat.st_mtime_ns,
+        'lrc_content': lrc_content,
+    }
+
+
+def _atomic_write_bytes(target: Path, data: bytes, temp_root: Path) -> None:
+    """先写入独立临时目录的 .part 文件，再原子移动至目标路径，确保 mp3/ 不留碎片。"""
+    temp_root.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix='part-', suffix='.part', dir=str(temp_root))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as fp:
+            fp.write(data)
+            fp.flush()
+        try:
+            os.replace(tmp_path, target)
+        except OSError:
+            # 跨文件系统挂载点回退：复制后删临时文件
+            shutil.copy2(tmp_path, target)
+            tmp_path.unlink(missing_ok=True)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _move_part_to_target(part_path: Path, target: Path) -> None:
+    """将已完整落盘的临时文件原子移动至最终位置，跨卷时自动回退安全复制。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(part_path, target)
+    except OSError:
+        shutil.copy2(part_path, target)
+        part_path.unlink(missing_ok=True)
+
+
+def sync_manifest_json(cur) -> None:
+    """将当前平铺曲库元数据与歌单结构原子同步为可读的 library.json 快照（位于 source/music）。"""
+    try:
+        cur.execute(
+            'SELECT id, rel_path, lyric_rel_path, title, artist, album, source, ext, size_bytes, duration_sec '
+            'FROM music_tracks ORDER BY updated_at DESC, id ASC'
+        )
+        tracks = cur.fetchall()
+        cur.execute('SELECT id, name, description FROM music_playlists ORDER BY id ASC')
+        playlists = cur.fetchall()
+        cur.execute(
+            'SELECT i.playlist_id, t.rel_path FROM music_playlist_items i '
+            'JOIN music_tracks t ON t.id = i.track_id '
+            'ORDER BY i.playlist_id ASC, i.position ASC, i.added_at ASC'
+        )
+        pl_map: dict[int, list[str]] = {}
+        for row in cur.fetchall():
+            pl_map.setdefault(int(row['playlist_id']), []).append(row['rel_path'])
+
+        payload = {
+            'updated_at': datetime.now(BEIJING_TZ).isoformat(timespec='seconds'),
+            'mp3_dir': str(mp3_dir()),
+            'tracks': [
+                {
+                    'id': row['id'],
+                    'file': row['rel_path'],
+                    'lyric_file': row['lyric_rel_path'],
+                    'title': row['title'],
+                    'artist': row['artist'],
+                    'album': row['album'],
+                    'source': row['source'],
+                    'ext': row['ext'],
+                    'size_bytes': int(row['size_bytes'] or 0),
+                    'duration_sec': row['duration_sec'],
+                }
+                for row in tracks
+            ],
+            'playlists': [
+                {
+                    'id': int(pl['id']),
+                    'name': pl['name'],
+                    'description': pl['description'],
+                    'files': pl_map.get(int(pl['id']), []),
+                }
+                for pl in playlists
+            ],
+        }
+        data = json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8')
+        _atomic_write_bytes(manifest_path(), data, tmp_dir())
+    except Exception:
+        logging.exception('同步 music library.json 快照失败')
+
+
+def _format_duration_label(sec: float | None) -> str:
+    """将秒数格式化为 mm:ss 字符串。"""
+    if not sec or sec <= 0:
+        return ''
+    total = int(sec)
+    return f'{total // 60}:{total % 60:02d}'
+
+
+def _serialize_track_row(row: dict[str, Any]) -> dict[str, Any]:
+    """将数据库曲目记录转换为接口返回对象。"""
+    tid = row['id']
+    has_lyric = bool(row.get('lyric_rel_path') or (row.get('lyric_text') or '').strip())
+    result = {
+        'id': tid,
+        'file': row['rel_path'],
+        'lyric_file': row.get('lyric_rel_path'),
+        'title': row.get('title') or Path(row['rel_path']).stem,
+        'artist': row.get('artist') or '未知艺人',
+        'album': row.get('album') or '',
+        'source': row.get('source') or 'local',
+        'ext': row.get('ext') or '',
+        'lossless': str(row.get('ext') or '').lower() in LOSSLESS_EXTS,
+        'size_bytes': int(row.get('size_bytes') or 0),
+        'duration_sec': row.get('duration_sec'),
+        'duration': _format_duration_label(row.get('duration_sec')),
+        'has_lyric': has_lyric,
+        'audio_url': f'/api/v1/music/library/{tid}/audio',
+        'download_url': f'/api/v1/music/library/{tid}/audio?download=1',
+        'lyric_url': f'/api/v1/music/library/{tid}/lyric',
+    }
+    for extra in ('match_score', 'match_field', 'match_type', 'matched_lyric', 'matched_time', 'position'):
+        if extra in row:
+            result[extra] = row[extra]
+    return result
+
+
+def upsert_track_from_file(
+    cur,
+    file_path: Path,
+    rel_path: str,
+    source: str = 'local',
+    override_title: str | None = None,
+    override_artist: str | None = None,
+    override_album: str | None = None,
+) -> dict[str, Any]:
+    """读取单个本地音频及其同名 .lrc 歌词，写入或更新 music_tracks 元数据与模糊索引。"""
+    meta = extract_audio_metadata(file_path, rel_path)
+    title = (override_title or meta['title'] or Path(rel_path).stem)[:250]
+    artist = (override_artist if override_artist is not None else meta['artist'])[:250]
+    album = (override_album if override_album is not None else meta['album'])[:250]
+    idx_fields = build_track_index_fields(title, artist, meta['lrc_content'])
+    rel_hash = _hash_rel_path(rel_path)
+
+    cur.execute('SELECT id, source FROM music_tracks WHERE rel_path_hash=%s', (rel_hash,))
+    existing = cur.fetchone()
+    if existing:
+        track_id = existing['id']
+        keep_source = existing['source'] if source == 'local' and existing.get('source') else source
+        cur.execute(
+            '''UPDATE music_tracks SET rel_path=%s, lyric_rel_path=%s, title=%s, artist=%s, album=%s,
+               source=%s, ext=%s, size_bytes=%s, duration_sec=%s, file_mtime_ns=%s,
+               lyric_text=%s, lyric_lines_json=%s, title_pinyin=%s, title_initials=%s,
+               artist_pinyin=%s, lyric_pinyin=%s WHERE id=%s''',
+            (
+                rel_path, meta['lyric_rel_path'], title, artist, album, keep_source,
+                meta['ext'], meta['size_bytes'], meta['duration_sec'], meta['file_mtime_ns'],
+                idx_fields['lyric_text'], idx_fields['lyric_lines_json'],
+                idx_fields['title_pinyin'], idx_fields['title_initials'],
+                idx_fields['artist_pinyin'], idx_fields['lyric_pinyin'], track_id,
+            ),
+        )
+    else:
+        track_id = str(uuid.uuid4())
+        cur.execute(
+            '''INSERT INTO music_tracks(
+               id, rel_path, rel_path_hash, lyric_rel_path, title, artist, album, source, ext,
+               size_bytes, duration_sec, file_mtime_ns, lyric_text, lyric_lines_json,
+               title_pinyin, title_initials, artist_pinyin, lyric_pinyin
+               ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
+            (
+                track_id, rel_path, rel_hash, meta['lyric_rel_path'], title, artist, album, source,
+                meta['ext'], meta['size_bytes'], meta['duration_sec'], meta['file_mtime_ns'],
+                idx_fields['lyric_text'], idx_fields['lyric_lines_json'],
+                idx_fields['title_pinyin'], idx_fields['title_initials'],
+                idx_fields['artist_pinyin'], idx_fields['lyric_pinyin'],
+            ),
+        )
+    cur.execute('SELECT * FROM music_tracks WHERE id=%s', (track_id,))
+    return cur.fetchone()
+
+
+def scan_mp3_library() -> dict[str, int]:
+    """扫描 /resources/mp3 目录同步新增/变更/移除的音频与 .lrc 文件，并刷新 library.json。"""
+    root = mp3_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    disk_files: dict[str, Path] = {}
+    for path in sorted(root.rglob('*')):
+        if path.is_symlink() or not path.is_file():
+            continue
+        ext = path.suffix.lstrip('.').lower()
+        if not is_allowed_audio_ext(ext):
+            continue
+        rel = path.relative_to(root).as_posix()
+        disk_files[rel] = path
+
+    added = 0
+    updated = 0
+    removed = 0
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute('SELECT id, rel_path, lyric_rel_path, file_mtime_ns, size_bytes FROM music_tracks')
+        existing_map = {row['rel_path']: row for row in cur.fetchall()}
+
+        # 清理磁盘上已不存在的索引项
+        for rel, row in list(existing_map.items()):
+            if rel not in disk_files:
+                cur.execute('DELETE FROM music_tracks WHERE id=%s', (row['id'],))
+                removed += 1
+
+        # 增量同步新增或发生改动（音频或配对 .lrc 变化）的文件
+        for rel, path in disk_files.items():
+            stat = path.stat()
+            lrc_path = path.with_suffix('.lrc')
+            lrc_rel = Path(rel).with_suffix('.lrc').as_posix() if lrc_path.is_file() else None
+            old = existing_map.get(rel)
+            if old is None:
+                upsert_track_from_file(cur, path, rel, source='local')
+                added += 1
+            else:
+                lrc_changed = (old.get('lyric_rel_path') != lrc_rel)
+                if lrc_path.is_file() and lrc_path.stat().st_mtime_ns > int(old.get('file_mtime_ns') or 0):
+                    lrc_changed = True
+                if (
+                    int(old.get('file_mtime_ns') or 0) != stat.st_mtime_ns
+                    or int(old.get('size_bytes') or 0) != stat.st_size
+                    or lrc_changed
+                ):
+                    upsert_track_from_file(cur, path, rel, source='local')
+                    updated += 1
+        sync_manifest_json(cur)
+        conn.commit()
+    return {'total': len(disk_files), 'added': added, 'updated': updated, 'removed': removed}
+
+
+# ---------------------------------------------------------------------------
+# 有界 TTL 在线曲目注册表与下载进度表（避免长期运行内存泄漏）
+# ---------------------------------------------------------------------------
+class TrackRegistry:
+    """在线搜索结果的内存 TTL 缓存（有界 LRU，供播放与下载直连复用）。"""
+
+    def __init__(self, max_items: int = 500, ttl_seconds: int = 7200) -> None:
+        self._lock = threading.Lock()
+        self._items: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._max_items = max_items
+        self._ttl = ttl_seconds
+
+    def _evict_locked(self, now: float) -> None:
+        """清理过期与超出容量上限的旧曲目缓存。"""
+        expired = [k for k, v in self._items.items() if now - v['created_at'] > self._ttl]
+        for k in expired:
+            self._items.pop(k, None)
+        while len(self._items) >= self._max_items:
+            self._items.popitem(last=False)
+
+    def add(self, song_info: Any, source_id: str, client: Any) -> str:
+        """登记单首在线搜索到的曲目并返回短 token。"""
+        token = uuid.uuid4().hex[:16]
+        headers = dict(getattr(client, 'default_download_headers', {}) or {})
+        headers.update(dict(getattr(song_info, 'default_download_headers', {}) or {}))
+        cookies = dict(getattr(client, 'default_download_cookies', {}) or {})
+        cookies.update(dict(getattr(song_info, 'default_download_cookies', {}) or {}))
+        meta = SOURCE_MAP.get(source_id, {})
+        now = time.monotonic()
+        with self._lock:
+            self._evict_locked(now)
+            self._items[token] = {
+                'song_info': song_info,
+                'source_id': source_id,
+                'region': meta.get('region', 'cn'),
+                'headers': headers,
+                'cookies': cookies,
+                'created_at': now,
+            }
+        return token
+
+    def get(self, token: str) -> dict[str, Any] | None:
+        """按 token 读取未过期的在线曲目上下文。"""
+        now = time.monotonic()
+        with self._lock:
+            entry = self._items.get(token)
+            if not entry:
+                return None
+            if now - entry['created_at'] > self._ttl:
+                self._items.pop(token, None)
+                return None
+            self._items.move_to_end(token)
+            return entry
+
+
+class DownloadTracker:
+    """后台分块下载任务的有界内存进度跟踪器。"""
+
+    def __init__(self, max_items: int = 200, ttl_seconds: int = 86400) -> None:
+        self._lock = threading.Lock()
+        self._records: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._max_items = max_items
+        self._ttl = ttl_seconds
+
+    def update(self, download_id: str, **fields: Any) -> None:
+        """更新指定下载任务进度字段并淘汰过期记录。"""
+        now = time.monotonic()
+        with self._lock:
+            expired = [k for k, v in self._records.items() if now - v.get('_mono', now) > self._ttl]
+            for k in expired:
+                self._records.pop(k, None)
+            if download_id not in self._records:
+                while len(self._records) >= self._max_items:
+                    self._records.popitem(last=False)
+                self._records[download_id] = {}
+            rec = self._records[download_id]
+            rec.update(fields)
+            rec['_mono'] = now
+            self._records.move_to_end(download_id)
+
+    def get(self, download_id: str) -> dict[str, Any] | None:
+        """获取可供接口序列化的下载状态副本。"""
+        with self._lock:
+            rec = self._records.get(download_id)
+            if not rec:
+                return None
+            return {k: v for k, v in rec.items() if k != '_mono'}
+
+
+REGISTRY = TrackRegistry()
+DOWNLOADS = DownloadTracker()
+
+
+class _NullProgress:
+    """替代 musicdl 内部 rich.Progress 的空对象，避免输出终端控制符。"""
+
+    def add_task(self, *args: Any, **kwargs: Any) -> int:
+        return 0
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def advance(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def __getattr__(self, _name: str):
+        return lambda *args, **kwargs: None
+
+
+def _track_payload(song_info: Any, token: str, source_id: str) -> dict[str, Any]:
+    """将 musicdl 的 SongInfo 对象序列化为前端统一的在线曲目 JSON。"""
+    def s(val: Any) -> str:
+        return '' if val is None else str(val).strip()
+
+    ext = s(getattr(song_info, 'ext', '')).lower().lstrip('.')
+    meta = SOURCE_MAP.get(source_id, {})
+    return {
+        'token': token,
+        'source_id': source_id,
+        'source': meta.get('short', source_id),
+        'source_label': meta.get('label', source_id),
+        'region': meta.get('region', 'cn'),
+        'song_name': s(getattr(song_info, 'song_name', '')) or '未知曲目',
+        'singers': s(getattr(song_info, 'singers', '')) or '未知艺人',
+        'album': s(getattr(song_info, 'album', '')),
+        'ext': ext,
+        'file_size': s(getattr(song_info, 'file_size', '')),
+        'duration': s(getattr(song_info, 'duration', '')),
+        'has_lyric': bool(s(getattr(song_info, 'lyric', ''))),
+        'lossless': ext in LOSSLESS_EXTS,
+        'stream_url': f'/api/v1/music/stream/{token}',
+        'lyric_url': f'/api/v1/music/lyric/{token}',
+    }
+
+
+def _is_playable_song_info(song_info: Any) -> bool:
+    """校验在线曲目是否包含合法 HTTP 纯音频直链，严格排除视频/MV 与 HLS。"""
+    url = getattr(song_info, 'download_url', None)
+    if not isinstance(url, str) or not url.startswith(('http://', 'https://')):
+        return False
+    protocol = str(getattr(song_info, 'protocol', 'HTTP') or 'HTTP').upper()
+    if protocol not in ('HTTP', 'HTTPS', ''):
+        return False
+    ext = str(getattr(song_info, 'ext', '') or '').lower().lstrip('.')
+    if ext in VIDEO_EXTS or (ext and not is_allowed_audio_ext(ext)):
+        return False
+    lower_url = url.lower().split('?', 1)[0]
+    if any(lower_url.endswith('.' + v) for v in VIDEO_EXTS):
+        return False
+    return True
+
+
+def _safe_client_search(client: Any, keyword: str, search_url: Any, overrides: dict[str, Any], bucket: list, progress: Any) -> None:
+    """安全调用单个 musicdl 音源分页 _search，捕获平台瞬时异常避免中断其他源。"""
+    try:
+        try:
+            client._search(
+                keyword=keyword,
+                search_url=search_url,
+                request_overrides=dict(overrides),
+                song_infos=bucket,
+                progress=progress,
+                progress_id=0,
+            )
+        except TypeError:
+            client._search(
+                keyword=keyword,
+                search_url=search_url,
+                request_overrides=dict(overrides),
+                song_infos=bucket,
+                progress=progress,
+            )
+    except Exception:
+        logging.debug('音源 %s 单页搜索异常', getattr(client, 'source', 'unknown'), exc_info=True)
+
+
+def _run_multi_source_search(
+    keyword: str,
+    sources: list[str],
+    loop: asyncio.AbstractEventLoop,
+    out_q: asyncio.Queue[str | None],
+    stop_event: threading.Event,
+) -> None:
+    """在后台线程池中并发驱动多个免登录音乐源，逐条解析结果实时推入 SSE 异步队列。"""
+    seen_lock = threading.Lock()
+    seen_ids: set[str] = set()
+    total_lock = threading.Lock()
+    total_count = [0]
+
+    def emit(event: str, data: dict[str, Any]) -> None:
+        if stop_event.is_set():
+            return
+        frame = f'event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n'
+        loop.call_soon_threadsafe(out_q.put_nowait, frame)
+
+    def drain(buckets: list[list[Any]], cursors: list[int], source_id: str, client: Any) -> int:
+        emitted = 0
+        for i, bucket in enumerate(buckets):
+            while cursors[i] < len(bucket) and not stop_event.is_set():
+                song = bucket[cursors[i]]
+                cursors[i] += 1
+                if not _is_playable_song_info(song):
+                    continue
+                ident = f"{source_id}:{getattr(song, 'identifier', '')}:{getattr(song, 'download_url', '')}"
+                with seen_lock:
+                    if ident in seen_ids:
+                        continue
+                    seen_ids.add(ident)
+                token = REGISTRY.add(song, source_id, client)
+                emit('result', _track_payload(song, token, source_id))
+                with total_lock:
+                    total_count[0] += 1
+                emitted += 1
+        return emitted
+
+    def worker(source_id: str) -> None:
+        if stop_event.is_set():
+            return
+        meta = SOURCE_MAP[source_id]
+        emit('source_start', {'source': source_id, 'label': meta['label'], 'region': meta['region']})
+        try:
+            client, overrides = build_isolated_client(source_id, work_dir())
+            progress = _NullProgress()
+            search_urls = client._constructsearchurls(keyword=keyword, rule={}, request_overrides=dict(overrides))
+            if not search_urls:
+                emit('source_done', {'source': source_id, 'count': 0, 'timed_out': False})
+                return
+            buckets: list[list[Any]] = [[] for _ in search_urls]
+            threads: list[threading.Thread] = []
+            for idx, surl in enumerate(search_urls):
+                t = threading.Thread(
+                    target=_safe_client_search,
+                    args=(client, keyword, surl, overrides, buckets[idx], progress),
+                    daemon=True,
+                )
+                t.start()
+                threads.append(t)
+
+            deadline = time.monotonic() + PER_SOURCE_TIMEOUT
+            cursors = [0] * len(buckets)
+            count = 0
+            while not stop_event.is_set():
+                count += drain(buckets, cursors, source_id, client)
+                if not any(t.is_alive() for t in threads) or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.12)
+            if not stop_event.is_set():
+                count += drain(buckets, cursors, source_id, client)
+                timed_out = any(t.is_alive() for t in threads)
+                emit('source_done', {'source': source_id, 'count': count, 'timed_out': timed_out})
+        except Exception as exc:
+            emit('source_error', {'source': source_id, 'message': str(exc)[:200]})
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(6, max(1, len(sources)))) as pool:
+            futures = [pool.submit(worker, sid) for sid in sources]
+            for fut in futures:
+                if stop_event.is_set():
+                    break
+                try:
+                    fut.result(timeout=PER_SOURCE_TIMEOUT + 5)
+                except Exception:
+                    continue
+        if not stop_event.is_set():
+            emit('done', {'count': total_count[0]})
+    finally:
+        loop.call_soon_threadsafe(out_q.put_nowait, None)
+
+
+# ---------------------------------------------------------------------------
+# 请求模型定义
+# ---------------------------------------------------------------------------
+class DownloadRequest(BaseModel):
+    token: str = Field(min_length=4, max_length=64)
+    playlist_id: int | None = None
+
+
+class LyricSaveBody(BaseModel):
+    lyric: str = Field(max_length=200000)
+
+
+class PlaylistCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default='', max_length=500)
+
+
+class PlaylistUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=500)
+
+
+class PlaylistTrackAdd(BaseModel):
+    track_ids: list[str] = Field(min_length=1, max_length=200)
+
+
+class PlaylistOrderBody(BaseModel):
+    track_ids: list[str] = Field(min_length=1, max_length=500)
+
+
+# ---------------------------------------------------------------------------
+# 页面与静态文件路由（不纳入 OpenAPI）
+# ---------------------------------------------------------------------------
+@router.get('/music', include_in_schema=False)
+def music_page():
+    """提供纯深色、无花哨背景、禁 MV 的双视图音乐播放器页面。"""
+    return FileResponse(STATIC_MUSIC_DIR / 'index.html')
+
+
+@router.get('/music/static/{filename}', include_in_schema=False)
+def music_static(filename: str):
+    """按白名单提供音乐播放器前端样式与脚本文件。"""
+    media = STATIC_ALLOWED_FILES.get(filename)
+    if not media:
+        raise HTTPException(404, '资源不存在')
+    return FileResponse(STATIC_MUSIC_DIR / filename, media_type=media)
+
+
+# ---------------------------------------------------------------------------
+# 音源、在线搜歌（歌名/歌词）与流式代理路由
+# ---------------------------------------------------------------------------
+@router.get('/api/v1/music/sources')
+def list_sources():
+    """列出全部 46 个免登录纯音频源与分组信息（国内源直连，海外源走代理）。"""
+    return {
+        'groups': SOURCE_GROUPS,
+        'sources': MUSIC_SOURCES,
+        'max_per_search': MAX_SOURCES_PER_SEARCH,
+        'default_sources': DEFAULT_SOURCE_IDS,
+    }
+
+
+@router.get('/api/v1/music/lyric-lookup')
+async def lyric_lookup(q: str = Query(..., min_length=2, max_length=120)):
+    """免登录按歌词片段反查候选歌名与歌手（网易云+QQ直连，LRCLIB代理）。"""
+    items = await online_lyric_lookup(q)
+    return {'query': q.strip(), 'candidates': items}
+
+
+@router.get('/api/v1/music/search')
+async def search_online(
+    request: Request,
+    q: str = Query(..., min_length=1, max_length=120),
+    sources: str = Query('', max_length=1000),
+    mode: str = Query('song', pattern='^(song|lyric)$'),
+):
+    """SSE 流式多源搜歌：支持歌名搜索与免登录歌词反查联动，单次最多 10 源并发。"""
+    keyword = q.strip()
+    if not keyword:
+        raise HTTPException(400, '请输入搜索关键词')
+    requested = [s.strip() for s in sources.split(',') if s.strip() in SOURCE_MAP]
+    if not requested:
+        requested = list(DEFAULT_SOURCE_IDS)
+    # 去重保序并限制并发源数量，防止单次全选 50 源打爆连接
+    unique_sources = list(dict.fromkeys(requested))
+    if len(unique_sources) > MAX_SOURCES_PER_SEARCH:
+        raise HTTPException(422, f'单次搜索最多同时选择 {MAX_SOURCES_PER_SEARCH} 个音乐源')
+
+    async def event_stream():
+        yield 'retry: 10000\n\n'
+        effective_keyword = keyword
+        if mode == 'lyric':
+            candidates = await online_lyric_lookup(keyword)
+            yield f'event: lyric_candidates\ndata: {json.dumps({"query": keyword, "candidates": candidates}, ensure_ascii=False)}\n\n'
+            if candidates:
+                top = candidates[0]
+                effective_keyword = f"{top['song_name']} {top['singers'].split(',')[0]}".strip()
+
+        loop = asyncio.get_running_loop()
+        out_q: asyncio.Queue[str | None] = asyncio.Queue()
+        stop_event = threading.Event()
+        runner = threading.Thread(
+            target=_run_multi_source_search,
+            args=(effective_keyword, unique_sources, loop, out_q, stop_event),
+            daemon=True,
+        )
+        runner.start()
+        try:
+            while True:
+                if await request.is_disconnected():
+                    stop_event.set()
+                    break
+                try:
+                    item = await asyncio.wait_for(out_q.get(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    yield ': keepalive\n\n'
+                    continue
+                if item is None:
+                    break
+                yield item
+        finally:
+            stop_event.set()
+
+    return StreamingResponse(
+        event_stream(),
+        media_type='text/event-stream',
+        headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
+    )
+
+
+@router.get('/api/v1/music/stream/{token}')
+async def stream_online_audio(token: str, request: Request):
+    """异步流式代理在线纯音频并完整透传 Range 请求头（国内直连，海外走 1087，禁止视频流）。"""
+    entry = REGISTRY.get(token)
+    if not entry:
+        raise HTTPException(404, '曲目已过期，请重新搜索')
+    song = entry['song_info']
+    url = getattr(song, 'download_url', None)
+    if not isinstance(url, str) or not url.startswith(('http://', 'https://')):
+        raise HTTPException(404, '该曲目无可用音频地址')
+
+    headers = {str(k): str(v) for k, v in (entry.get('headers') or {}).items() if v is not None}
+    range_header = request.headers.get('range')
+    if range_header:
+        headers['Range'] = range_header
+
+    proxy = httpx_proxy_for_region(entry.get('region', 'cn'))
+    client = httpx.AsyncClient(
+        proxy=proxy,
+        trust_env=False,
+        verify=False,
+        follow_redirects=True,
+        timeout=httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0),
+    )
+    try:
+        req = client.build_request('GET', url, headers=headers, cookies=entry.get('cookies') or {})
+        upstream = await client.send(req, stream=True)
+    except Exception as exc:
+        await client.aclose()
+        raise HTTPException(502, f'上游音频拉取失败: {exc}') from None
+
+    upstream_ct = (upstream.headers.get('content-type') or '').lower()
+    if upstream_ct.startswith('video/'):
+        await upstream.aclose()
+        await client.aclose()
+        raise HTTPException(415, '禁止播放视频或 MV 内容')
+
+    ext = str(getattr(song, 'ext', '') or 'mp3').lower().lstrip('.')
+    resp_headers: dict[str, str] = {
+        'Content-Type': EXT_TO_MIME.get(ext, upstream.headers.get('content-type') or 'audio/mpeg'),
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-cache',
+    }
+    for key in ('Content-Length', 'Content-Range'):
+        if key in upstream.headers:
+            resp_headers[key] = upstream.headers[key]
+
+    async def body_iter():
+        try:
+            async for chunk in upstream.aiter_bytes(chunk_size=65536):
+                if chunk:
+                    yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(body_iter(), status_code=upstream.status_code, headers=resp_headers)
+
+
+@router.get('/api/v1/music/lyric/{token}')
+def get_online_lyric(token: str):
+    """获取在线搜索曲目的 LRC 歌词文本。"""
+    entry = REGISTRY.get(token)
+    if not entry:
+        return {'lyric': ''}
+    return {'lyric': str(getattr(entry['song_info'], 'lyric', '') or '')}
+
+
+def _choose_download_filename(song_name: str, singers: str, ext: str, source_short: str) -> str:
+    """为在线下载歌曲构造清晰原始文件名，重名时追加音源后缀避免覆盖已有本地曲目。"""
+    base = f'{_safe_download_stem(song_name)} - {_safe_download_stem(singers)}' if singers else _safe_download_stem(song_name)
+    candidate = f'{base}.{ext}'
+    root = mp3_dir()
+    if not (root / candidate).exists():
+        return candidate
+    with_src = f'{base} ({_safe_download_stem(source_short)}).{ext}'
+    if not (root / with_src).exists():
+        return with_src
+    idx = 2
+    while (root / f'{base} ({idx}).{ext}').exists():
+        idx += 1
+    return f'{base} ({idx}).{ext}'
+
+
+def _run_download_task(download_id: str, token: str, playlist_id: int | None) -> None:
+    """后台分块下载纯音频至 source/music/tmp/*.part，校验完成后原子移入 /resources/mp3 并同存 .lrc。"""
+    entry = REGISTRY.get(token)
+    if not entry:
+        DOWNLOADS.update(download_id, status='error', message='曲目已过期，请重新搜索')
+        return
+    song = entry['song_info']
+    url = getattr(song, 'download_url', None)
+    if not isinstance(url, str) or not url.startswith(('http://', 'https://')):
+        DOWNLOADS.update(download_id, status='error', message='该曲目无有效下载地址')
+        return
+    ext = str(getattr(song, 'ext', '') or 'mp3').lower().lstrip('.')
+    if not is_allowed_audio_ext(ext):
+        DOWNLOADS.update(download_id, status='error', message='拒绝下载非纯音频/MV 文件')
+        return
+
+    song_name = str(getattr(song, 'song_name', '') or '未知曲目').strip()
+    singers = str(getattr(song, 'singers', '') or '').strip()
+    album = str(getattr(song, 'album', '') or '').strip()
+    source_id = entry.get('source_id', 'online')
+    source_short = SOURCE_MAP.get(source_id, {}).get('short', source_id)
+    fname = _choose_download_filename(song_name, singers, ext, source_short)
+    target_path = mp3_dir() / fname
+    part_dir = tmp_dir()
+    part_dir.mkdir(parents=True, exist_ok=True)
+    part_path = part_dir / f'{download_id}.part'
+
+    proxy = httpx_proxy_for_region(entry.get('region', 'cn'))
+    headers = {str(k): str(v) for k, v in (entry.get('headers') or {}).items() if v is not None}
+    try:
+        with httpx.Client(proxy=proxy, trust_env=False, verify=False, follow_redirects=True, timeout=httpx.Timeout(10.0, read=60.0)) as client:
+            with client.stream('GET', url, headers=headers, cookies=entry.get('cookies') or {}) as resp:
+                resp.raise_for_status()
+                ct = (resp.headers.get('content-type') or '').lower()
+                if ct.startswith('video/'):
+                    raise ValueError('上游返回视频内容，已拦截')
+                total = int(float(resp.headers.get('content-length') or 0))
+                if total <= 0:
+                    total = int(getattr(song, 'file_size_bytes', 0) or 0)
+                DOWNLOADS.update(download_id, status='downloading', name=fname, total=total, downloaded=0, speed=0)
+                done = 0
+                last_t = time.monotonic()
+                last_b = 0
+                with part_path.open('wb') as fp:
+                    for chunk in resp.iter_bytes(chunk_size=262144):
+                        if not chunk:
+                            continue
+                        fp.write(chunk)
+                        done += len(chunk)
+                        now = time.monotonic()
+                        if now - last_t >= 0.25:
+                            speed = (done - last_b) / max(now - last_t, 0.001)
+                            DOWNLOADS.update(download_id, downloaded=done, total=total, speed=speed)
+                            last_t, last_b = now, done
+        if done <= 0:
+            raise ValueError('下载文件为空')
+        _move_part_to_target(part_path, target_path)
+
+        # 自动同存同名 .lrc 歌词到 /resources/mp3
+        raw_lrc = str(getattr(song, 'lyric', '') or '').strip()
+        if not raw_lrc:
+            try:
+                fetched_lrc, _ = asyncio.run(online_fetch_lyric(song_name, singers))
+                raw_lrc = fetched_lrc
+            except Exception:
+                raw_lrc = ''
+        if raw_lrc:
+            lrc_target = target_path.with_suffix('.lrc')
+            _atomic_write_bytes(lrc_target, raw_lrc.encode('utf-8'), tmp_dir())
+
+        # 入库 MySQL 曲库索引 + 可选加入歌单 + 更新 library.json
+        with connect() as conn, conn.cursor() as cur:
+            row = upsert_track_from_file(
+                cur,
+                target_path,
+                fname,
+                source=source_short,
+                override_title=song_name,
+                override_artist=singers,
+                override_album=album,
+            )
+            track_id = row['id']
+            if playlist_id is not None:
+                cur.execute('SELECT id FROM music_playlists WHERE id=%s', (playlist_id,))
+                if cur.fetchone():
+                    cur.execute(
+                        'SELECT COALESCE(MAX(position), -1) + 1 AS pos FROM music_playlist_items WHERE playlist_id=%s',
+                        (playlist_id,),
+                    )
+                    pos = int(cur.fetchone()['pos'])
+                    cur.execute(
+                        'INSERT IGNORE INTO music_playlist_items(playlist_id, track_id, position) VALUES(%s,%s,%s)',
+                        (playlist_id, track_id, pos),
+                    )
+            sync_manifest_json(cur)
+            conn.commit()
+        DOWNLOADS.update(
+            download_id,
+            status='done',
+            name=fname,
+            downloaded=done,
+            total=total or done,
+            speed=0,
+            track_id=track_id,
+            download_url=f'/api/v1/music/library/{track_id}/audio?download=1',
+        )
+    except Exception as exc:
+        part_path.unlink(missing_ok=True)
+        DOWNLOADS.update(download_id, status='error', message=str(exc)[:240])
+
+
+@router.post('/api/v1/music/downloads', status_code=202)
+def start_online_download(body: DownloadRequest):
+    """提交在线曲目分块下载任务，完成后持久化存入 /resources/mp3 并自动同存歌词与索引。"""
+    entry = REGISTRY.get(body.token)
+    if not entry:
+        raise HTTPException(404, '曲目已过期，请重新搜索')
+    download_id = uuid.uuid4().hex[:16]
+    song_name = str(getattr(entry['song_info'], 'song_name', '') or '未知曲目')
+    DOWNLOADS.update(download_id, status='starting', name=song_name, downloaded=0, total=0, speed=0)
+    threading.Thread(
+        target=_run_download_task,
+        args=(download_id, body.token, body.playlist_id),
+        daemon=True,
+    ).start()
+    return {'download_id': download_id, 'status': 'starting'}
+
+
+@router.get('/api/v1/music/downloads/{download_id}/progress')
+async def download_progress_stream(download_id: str, request: Request):
+    """SSE 实时推送在线歌曲下载字节数、速率与最终入库结果。"""
+    async def frames():
+        yield 'retry: 10000\n\n'
+        while True:
+            if await request.is_disconnected():
+                return
+            rec = DOWNLOADS.get(download_id)
+            if not rec:
+                yield 'event: error\ndata: {"message":"下载任务不存在或已过期"}\n\n'
+                return
+            yield f'event: progress\ndata: {json.dumps(rec, ensure_ascii=False)}\n\n'
+            if rec.get('status') in ('done', 'error'):
+                return
+            await asyncio.sleep(0.3)
+
+    return StreamingResponse(
+        frames(),
+        media_type='text/event-stream',
+        headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
+    )
+
+
+# ---------------------------------------------------------------------------
+# 110 本地曲库：扫描、三层模糊搜索、上传音频/歌词、补歌词、播放与删除
+# ---------------------------------------------------------------------------
+@router.post('/api/v1/music/library/scan')
+def scan_library():
+    """扫描 /resources/mp3 中全部纯音频与 .lrc 文件，增量同步 MySQL 索引与 library.json。"""
+    return scan_mp3_library()
+
+
+@router.get('/api/v1/music/library')
+def list_or_search_library(
+    q: str = Query('', max_length=120),
+    limit: int = Query(100, ge=1, le=500),
+):
+    """查询 110 本地曲库；提供 q 时执行歌名+歌词+拼音三层模糊搜索并返回命中句时间戳。"""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute('SELECT * FROM music_tracks ORDER BY updated_at DESC, id ASC')
+        rows = cur.fetchall()
+    if q.strip():
+        matched = fuzzy_search_tracks(rows, q.strip(), limit=limit)
+    else:
+        matched = rows[:limit]
+    return {
+        'total': len(rows),
+        'query': q.strip(),
+        'items': [_serialize_track_row(row) for row in matched],
+    }
+
+
+@router.post('/api/v1/music/library/upload', status_code=201)
+async def upload_music_files(
+    files: list[UploadFile] = File(...),
+    overwrite: bool = Form(False),
+    playlist_id: int | None = Form(None),
+):
+    """批量上传纯音频与 .lrc 歌词，平铺写入 /resources/mp3 且保持用户原始文件名不改名。"""
+    if not files:
+        raise HTTPException(422, '请至少选择一个音频或 .lrc 歌词文件')
+    root = mp3_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    saved_audio: list[tuple[str, Path]] = []
+    saved_lyrics: list[str] = []
+    skipped: list[dict[str, str]] = []
+
+    for up in files:
+        try:
+            leaf = validate_flat_filename(up.filename or '')
+        except HTTPException as exc:
+            skipped.append({'file': str(up.filename or ''), 'reason': str(exc.detail)})
+            continue
+        ext = Path(leaf).suffix.lstrip('.').lower()
+        if ext in VIDEO_EXTS:
+            skipped.append({'file': leaf, 'reason': '禁止上传视频或 MV 文件'})
+            continue
+        if ext != 'lrc' and not is_allowed_audio_ext(ext):
+            skipped.append({'file': leaf, 'reason': f'不支持的文件格式 .{ext}'})
+            continue
+        target = resolve_mp3_path(leaf)
+        # 音频文件默认不覆盖，保护原文件不改动；.lrc 歌词允许覆盖更新
+        if target.exists() and ext != 'lrc' and not overwrite:
+            skipped.append({'file': leaf, 'reason': '同名音频已存在（保留原文件未覆盖）'})
+            continue
+
+        part_dir = tmp_dir()
+        part_dir.mkdir(parents=True, exist_ok=True)
+        part_path = part_dir / f'upload-{uuid.uuid4().hex[:12]}.part'
+        try:
+            with part_path.open('wb') as fp:
+                while chunk := await up.read(262144):
+                    fp.write(chunk)
+            if part_path.stat().st_size == 0:
+                part_path.unlink(missing_ok=True)
+                skipped.append({'file': leaf, 'reason': '文件内容为空'})
+                continue
+            _move_part_to_target(part_path, target)
+        except Exception as exc:
+            part_path.unlink(missing_ok=True)
+            skipped.append({'file': leaf, 'reason': str(exc)[:120]})
+            continue
+        finally:
+            await up.close()
+
+        if ext == 'lrc':
+            saved_lyrics.append(leaf)
+        else:
+            saved_audio.append((leaf, target))
+
+    # 对本次上传的音频与被 .lrc 影响的已有音频刷新 MySQL 索引与 library.json
+    indexed: list[dict[str, Any]] = []
+    with connect() as conn, conn.cursor() as cur:
+        touched_paths = {rel for rel, _ in saved_audio}
+        for rel, target in saved_audio:
+            row = upsert_track_from_file(cur, target, rel, source='upload')
+            indexed.append(_serialize_track_row(row))
+            if playlist_id is not None:
+                cur.execute('SELECT id FROM music_playlists WHERE id=%s', (playlist_id,))
+                if cur.fetchone():
+                    cur.execute(
+                        'SELECT COALESCE(MAX(position), -1) + 1 AS pos FROM music_playlist_items WHERE playlist_id=%s',
+                        (playlist_id,),
+                    )
+                    pos = int(cur.fetchone()['pos'])
+                    cur.execute(
+                        'INSERT IGNORE INTO music_playlist_items(playlist_id, track_id, position) VALUES(%s,%s,%s)',
+                        (playlist_id, row['id'], pos),
+                    )
+        # 为单独上传的 .lrc 刷新同干名已有音频的歌词索引
+        for lrc_name in saved_lyrics:
+            stem = Path(lrc_name).stem
+            for audio_ext in AUDIO_EXTS:
+                candidate = f'{stem}.{audio_ext}'
+                if candidate in touched_paths:
+                    continue
+                audio_path = root / candidate
+                if audio_path.is_file():
+                    row = upsert_track_from_file(cur, audio_path, candidate, source='local')
+                    indexed.append(_serialize_track_row(row))
+        sync_manifest_json(cur)
+        conn.commit()
+
+    if not saved_audio and not saved_lyrics and skipped:
+        return JSONResponse(status_code=409 if any('已存在' in s['reason'] for s in skipped) else 422, content={
+            'uploaded_audio': 0,
+            'uploaded_lyrics': 0,
+            'items': [],
+            'skipped': skipped,
+            'detail': skipped[0]['reason'],
+        })
+
+    return {
+        'uploaded_audio': len(saved_audio),
+        'uploaded_lyrics': len(saved_lyrics),
+        'items': indexed,
+        'skipped': skipped,
+    }
+
+
+def _get_track_or_404(cur, track_id: str) -> dict[str, Any]:
+    """按 track_id 读取曲目记录，不存在抛出 HTTP 404。"""
+    cur.execute('SELECT * FROM music_tracks WHERE id=%s', (track_id,))
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, '曲目不存在')
+    return row
+
+
+@router.get('/api/v1/music/library/{track_id}/audio')
+def serve_local_audio(track_id: str, download: int = Query(0, ge=0, le=1)):
+    """播放（原生支持 Range 拖动）或附件下载 110 本地曲库音频文件。"""
+    with connect() as conn, conn.cursor() as cur:
+        row = _get_track_or_404(cur, track_id)
+    path = resolve_mp3_path(row['rel_path'])
+    if not path.is_file():
+        raise HTTPException(404, '音频文件已在磁盘中被移除，请刷新扫描曲库')
+    ext = path.suffix.lstrip('.').lower()
+    if not is_allowed_audio_ext(ext):
+        raise HTTPException(415, '禁止访问非纯音频文件')
+    media = EXT_TO_MIME.get(ext, 'application/octet-stream')
+    headers: dict[str, str] = {'Accept-Ranges': 'bytes'}
+    if download == 1:
+        encoded = quote(path.name)
+        headers['Content-Disposition'] = f"attachment; filename*=UTF-8''{encoded}"
+    return FileResponse(path, media_type=media, headers=headers)
+
+
+@router.get('/api/v1/music/library/{track_id}/lyric')
+def get_local_lyric(track_id: str):
+    """读取本地曲库曲目的 .lrc 歌词文件内容（无 .lrc 时回退内嵌/索引歌词）。"""
+    with connect() as conn, conn.cursor() as cur:
+        row = _get_track_or_404(cur, track_id)
+    if row.get('lyric_rel_path'):
+        lrc_path = resolve_mp3_path(row['lyric_rel_path'])
+        if lrc_path.is_file():
+            return {'lyric': _read_lrc_text_file(lrc_path), 'lyric_file': row['lyric_rel_path']}
+    audio_path = resolve_mp3_path(row['rel_path'])
+    if audio_path.is_file():
+        meta = extract_audio_metadata(audio_path, row['rel_path'])
+        if meta['lrc_content']:
+            return {'lyric': meta['lrc_content'], 'lyric_file': meta['lyric_rel_path']}
+    return {'lyric': row.get('lyric_text') or '', 'lyric_file': None}
+
+
+@router.put('/api/v1/music/library/{track_id}/lyric')
+def save_local_lyric(track_id: str, body: LyricSaveBody):
+    """为指定本地歌曲写入或替换同名 .lrc 文件并实时重建模糊搜索索引。"""
+    with connect() as conn, conn.cursor() as cur:
+        row = _get_track_or_404(cur, track_id)
+        audio_path = resolve_mp3_path(row['rel_path'])
+        if not audio_path.is_file():
+            raise HTTPException(404, '对应音频文件不存在')
+        lrc_path = audio_path.with_suffix('.lrc')
+        content = body.lyric.strip()
+        if content:
+            _atomic_write_bytes(lrc_path, content.encode('utf-8'), tmp_dir())
+        else:
+            lrc_path.unlink(missing_ok=True)
+        updated = upsert_track_from_file(cur, audio_path, row['rel_path'], source=row['source'])
+        sync_manifest_json(cur)
+        conn.commit()
+    return {'track': _serialize_track_row(updated), 'lyric': content}
+
+
+@router.post('/api/v1/music/library/{track_id}/fetch-lyric')
+async def fetch_local_lyric(track_id: str):
+    """为缺少歌词的本地曲目免登录在线抓取 .lrc 歌词并写入 /resources/mp3 与模糊索引。"""
+    with connect() as conn, conn.cursor() as cur:
+        row = _get_track_or_404(cur, track_id)
+    audio_path = resolve_mp3_path(row['rel_path'])
+    if not audio_path.is_file():
+        raise HTTPException(404, '对应音频文件不存在')
+    lrc, provider = await online_fetch_lyric(row.get('title') or '', row.get('artist') or '')
+    if not lrc:
+        raise HTTPException(404, '未在免登录歌词库中找到匹配歌词')
+    lrc_path = audio_path.with_suffix('.lrc')
+    _atomic_write_bytes(lrc_path, lrc.encode('utf-8'), tmp_dir())
+    with connect() as conn, conn.cursor() as cur:
+        updated = upsert_track_from_file(cur, audio_path, row['rel_path'], source=row['source'])
+        sync_manifest_json(cur)
+        conn.commit()
+    return {'provider': provider, 'track': _serialize_track_row(updated), 'lyric': lrc}
+
+
+@router.delete('/api/v1/music/library/{track_id}')
+def delete_local_track(track_id: str):
+    """删除本地曲库中的音频文件及其配对 .lrc 歌词，并同步清理数据库与 library.json。"""
+    with connect() as conn, conn.cursor() as cur:
+        row = _get_track_or_404(cur, track_id)
+        audio_path = resolve_mp3_path(row['rel_path'])
+        lrc_path = resolve_mp3_path(row['lyric_rel_path']) if row.get('lyric_rel_path') else audio_path.with_suffix('.lrc')
+        audio_path.unlink(missing_ok=True)
+        if lrc_path.is_file():
+            lrc_path.unlink(missing_ok=True)
+        cur.execute('DELETE FROM music_tracks WHERE id=%s', (track_id,))
+        sync_manifest_json(cur)
+        conn.commit()
+    return {'deleted_id': track_id, 'file': row['rel_path']}
+
+
+# ---------------------------------------------------------------------------
+# 歌单持久化管理
+# ---------------------------------------------------------------------------
+@router.get('/api/v1/music/playlists')
+def list_playlists():
+    """列出全部自定义歌单及其曲目数量。"""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            '''SELECT p.id, p.name, p.description, p.created_at, p.updated_at,
+               COUNT(i.track_id) AS track_count
+               FROM music_playlists p
+               LEFT JOIN music_playlist_items i ON i.playlist_id = p.id
+               GROUP BY p.id
+               ORDER BY p.id ASC'''
+        )
+        rows = cur.fetchall()
+    return {'items': rows}
+
+
+@router.post('/api/v1/music/playlists', status_code=201)
+def create_playlist(body: PlaylistCreate):
+    """创建新歌单并同步更新 library.json 结构记录。"""
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(422, '歌单名称不能为空')
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute('SELECT id FROM music_playlists WHERE name=%s', (name,))
+        if cur.fetchone():
+            raise HTTPException(409, '已存在同名歌单')
+        cur.execute(
+            'INSERT INTO music_playlists(name, description) VALUES(%s,%s)',
+            (name, body.description.strip()),
+        )
+        pid = cur.lastrowid
+        sync_manifest_json(cur)
+        conn.commit()
+    return {'id': pid, 'name': name, 'description': body.description.strip(), 'track_count': 0}
+
+
+@router.patch('/api/v1/music/playlists/{playlist_id}')
+def update_playlist(playlist_id: int, body: PlaylistUpdate):
+    """重命名歌单或更新简介并同步更新 library.json。"""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute('SELECT * FROM music_playlists WHERE id=%s', (playlist_id,))
+        pl = cur.fetchone()
+        if not pl:
+            raise HTTPException(404, '歌单不存在')
+        new_name = body.name.strip() if body.name is not None else pl['name']
+        new_desc = body.description.strip() if body.description is not None else pl['description']
+        if not new_name:
+            raise HTTPException(422, '歌单名称不能为空')
+        if new_name != pl['name']:
+            cur.execute('SELECT id FROM music_playlists WHERE name=%s AND id!=%s', (new_name, playlist_id))
+            if cur.fetchone():
+                raise HTTPException(409, '已存在同名歌单')
+        cur.execute('UPDATE music_playlists SET name=%s, description=%s WHERE id=%s', (new_name, new_desc, playlist_id))
+        sync_manifest_json(cur)
+        conn.commit()
+    return {'id': playlist_id, 'name': new_name, 'description': new_desc}
+
+
+@router.delete('/api/v1/music/playlists/{playlist_id}')
+def delete_playlist(playlist_id: int):
+    """删除歌单记录（不删除磁盘上的歌曲文件），并同步更新 library.json。"""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute('SELECT id FROM music_playlists WHERE id=%s', (playlist_id,))
+        if not cur.fetchone():
+            raise HTTPException(404, '歌单不存在')
+        cur.execute('DELETE FROM music_playlists WHERE id=%s', (playlist_id,))
+        sync_manifest_json(cur)
+        conn.commit()
+    return {'deleted_id': playlist_id}
+
+
+@router.get('/api/v1/music/playlists/{playlist_id}/tracks')
+def list_playlist_tracks(playlist_id: int, q: str = Query('', max_length=120)):
+    """查询指定歌单内的曲目列表；支持传入 q 在歌单内执行歌名/歌词模糊筛选。"""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute('SELECT * FROM music_playlists WHERE id=%s', (playlist_id,))
+        pl = cur.fetchone()
+        if not pl:
+            raise HTTPException(404, '歌单不存在')
+        cur.execute(
+            '''SELECT t.*, i.position
+               FROM music_playlist_items i
+               JOIN music_tracks t ON t.id = i.track_id
+               WHERE i.playlist_id=%s
+               ORDER BY i.position ASC, i.added_at ASC''',
+            (playlist_id,),
+        )
+        rows = cur.fetchall()
+    matched = fuzzy_search_tracks(rows, q.strip(), limit=500) if q.strip() else rows
+    return {
+        'playlist': pl,
+        'total': len(rows),
+        'items': [_serialize_track_row(row) for row in matched],
+    }
+
+
+@router.post('/api/v1/music/playlists/{playlist_id}/tracks')
+def add_tracks_to_playlist(playlist_id: int, body: PlaylistTrackAdd):
+    """将一首或多首本地曲库歌曲加入指定歌单（重复项幂等忽略）。"""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute('SELECT id FROM music_playlists WHERE id=%s', (playlist_id,))
+        if not cur.fetchone():
+            raise HTTPException(404, '歌单不存在')
+        cur.execute('SELECT COALESCE(MAX(position), -1) + 1 AS pos FROM music_playlist_items WHERE playlist_id=%s', (playlist_id,))
+        pos = int(cur.fetchone()['pos'])
+        added = 0
+        for tid in body.track_ids:
+            cur.execute('SELECT id FROM music_tracks WHERE id=%s', (tid,))
+            if not cur.fetchone():
+                continue
+            cur.execute(
+                'INSERT IGNORE INTO music_playlist_items(playlist_id, track_id, position) VALUES(%s,%s,%s)',
+                (playlist_id, tid, pos),
+            )
+            if cur.rowcount > 0:
+                added += 1
+                pos += 1
+        sync_manifest_json(cur)
+        conn.commit()
+    return {'playlist_id': playlist_id, 'added': added}
+
+
+@router.delete('/api/v1/music/playlists/{playlist_id}/tracks/{track_id}')
+def remove_track_from_playlist(playlist_id: int, track_id: str):
+    """从指定歌单移除单首曲目（不删除曲库原文件）。"""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute('DELETE FROM music_playlist_items WHERE playlist_id=%s AND track_id=%s', (playlist_id, track_id))
+        if cur.rowcount == 0:
+            raise HTTPException(404, '歌单中不存在该曲目')
+        sync_manifest_json(cur)
+        conn.commit()
+    return {'playlist_id': playlist_id, 'removed_track_id': track_id}
+
+
+@router.put('/api/v1/music/playlists/{playlist_id}/order')
+def reorder_playlist(playlist_id: int, body: PlaylistOrderBody):
+    """按给定 track_ids 顺序重新排列歌单内曲目位置。"""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute('SELECT id FROM music_playlists WHERE id=%s', (playlist_id,))
+        if not cur.fetchone():
+            raise HTTPException(404, '歌单不存在')
+        for idx, tid in enumerate(body.track_ids):
+            cur.execute(
+                'UPDATE music_playlist_items SET position=%s WHERE playlist_id=%s AND track_id=%s',
+                (idx, playlist_id, tid),
+            )
+        sync_manifest_json(cur)
+        conn.commit()
+    return {'playlist_id': playlist_id, 'count': len(body.track_ids)}

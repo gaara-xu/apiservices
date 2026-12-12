@@ -70,6 +70,8 @@ app.include_router(voice_maintenance_router)
 from .api_stats import api_visit_middleware, router as api_stats_router
 app.middleware('http')(api_visit_middleware)
 app.include_router(api_stats_router)
+from .music_player import router as music_router
+app.include_router(music_router)
 app.include_router(task_scheduler.router)
 app.include_router(metrics_router)
 app.include_router(vpn_router)

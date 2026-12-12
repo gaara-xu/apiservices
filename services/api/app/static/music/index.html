@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>声轨 · 音乐播放器</title>
+  <link rel="stylesheet" href="/music/static/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 左侧导航与歌单栏 -->
+    <aside class="sidebar" id="sidebar" aria-label="音乐导航">
+      <div class="brand">
+        <div class="brand-bars" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+        <div>
+          <div class="brand-name">声轨音乐</div>
+          <div class="brand-sub">纯音频 · 同步歌词</div>
+        </div>
+        <button type="button" class="icon-btn mobile-only" id="closeSidebarBtn" aria-label="收起导航">✕</button>
+      </div>
+
+      <nav class="nav-group">
+        <div class="nav-title">音乐空间</div>
+        <button type="button" class="nav-item active" data-view="online">
+          <span>在线搜索</span><span class="nav-badge" id="onlineCountBadge">46源</span>
+        </button>
+        <button type="button" class="nav-item" data-view="library">
+          <span>110 本地曲库</span><span class="nav-badge" id="libraryCountBadge">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="local">
+          <span>本机临时播放</span><span class="nav-badge" id="localCountBadge">0</span>
+        </button>
+      </nav>
+
+      <div class="nav-group playlist-group">
+        <div class="nav-title-row">
+          <span class="nav-title">我的歌单</span>
+          <button type="button" class="mini-btn" id="newPlaylistBtn" title="新建歌单">+ 新建</button>
+        </div>
+        <ul class="playlist-nav" id="playlistNav"></ul>
+      </div>
+
+      <div class="sidebar-footer">
+        <a href="/image-preference">← 图片首页</a>
+        <a href="/apiManger">接口目录</a>
+      </div>
+    </aside>
+
+    <div class="sidebar-mask" id="sidebarMask" hidden></div>
+
+    <!-- 右侧主内容区 -->
+    <main class="workspace">
+      <header class="topbar">
+        <button type="button" class="icon-btn mobile-only" id="openSidebarBtn" aria-label="展开导航">☰</button>
+        <div class="view-heading">
+          <h1 id="viewTitle">在线搜索</h1>
+          <span class="view-hint" id="viewSubtitle">46 个免登录纯音频源 · 国内直连跳过代理</span>
+        </div>
+
+        <form class="search-box" id="searchForm" autocomplete="off">
+          <input id="searchInput" type="text" placeholder="搜索歌名、歌手或歌词片段…" spellcheck="false">
+          <button type="button" class="clear-btn" id="clearSearchBtn" hidden aria-label="清空搜索">✕</button>
+          <button type="submit" class="primary-btn" id="searchSubmitBtn">搜索</button>
+        </form>
+      </header>
+
+      <!-- 在线搜索专属工具条 -->
+      <section class="toolbar" id="onlineToolbar">
+        <div class="segmented" role="tablist" aria-label="搜索模式">
+          <button type="button" class="seg-btn active" data-search-mode="song">搜歌名</button>
+          <button type="button" class="seg-btn" data-search-mode="lyric">按歌词找歌</button>
+        </div>
+        <button type="button" class="pill-btn" id="openSourcePickerBtn">
+          选择音乐源 <strong id="selectedSourceCount">4</strong>/<span id="totalSourceCount">46</span>
+        </button>
+        <div class="quick-sources" id="quickSources"></div>
+        <span class="status-text" id="onlineStatus"></span>
+      </section>
+
+      <!-- 110 本地曲库专属工具条 -->
+      <section class="toolbar" id="libraryToolbar" hidden>
+        <button type="button" class="primary-btn small" id="uploadTriggerBtn">上传歌曲 / 歌词</button>
+        <button type="button" class="pill-btn" id="uploadFolderTriggerBtn">上传文件夹</button>
+        <button type="button" class="pill-btn" id="scanLibraryBtn">扫描 /mp3 目录</button>
+        <button type="button" class="pill-btn" id="playAllLibraryBtn">播放全部</button>
+        <span class="status-text" id="libraryStatus">支持歌名、歌词片段、错别字与拼音/首字母模糊搜索</span>
+        <input type="file" id="uploadFilesInput" multiple accept=".mp3,.flac,.wav,.m4a,.aac,.ogg,.opus,.wma,.lrc" hidden>
+        <input type="file" id="uploadFolderInput" webkitdirectory directory multiple hidden>
+      </section>
+
+      <!-- 本机临时播放专属工具条 -->
+      <section class="toolbar" id="localToolbar" hidden>
+        <button type="button" class="primary-btn small" id="pickLocalFilesBtn">选择本机音频 / 歌词</button>
+        <button type="button" class="pill-btn" id="pickLocalFolderBtn">选择本地文件夹</button>
+        <button type="button" class="pill-btn" id="playAllLocalBtn">播放全部</button>
+        <button type="button" class="pill-btn danger-ghost" id="clearLocalBtn">清空临时列表</button>
+        <span class="status-text" id="localStatus">零上传在浏览器本地播放，自动配对同名 .lrc 歌词</span>
+        <input type="file" id="localFilesInput" multiple accept=".mp3,.flac,.wav,.m4a,.aac,.ogg,.opus,.wma,.lrc" hidden>
+        <input type="file" id="localFolderInput" webkitdirectory directory multiple hidden>
+      </section>
+
+      <!-- 歌单视图专属工具条 -->
+      <section class="toolbar" id="playlistToolbar" hidden>
+        <button type="button" class="primary-btn small" id="playAllPlaylistBtn">播放歌单</button>
+        <button type="button" class="pill-btn" id="renamePlaylistBtn">编辑歌单</button>
+        <button type="button" class="pill-btn danger-ghost" id="deletePlaylistBtn">删除歌单</button>
+        <span class="status-text" id="playlistStatus"></span>
+      </section>
+
+      <!-- 在线按歌词反查候选区 -->
+      <section class="candidates-bar" id="lyricCandidatesBar" hidden>
+        <div class="candidates-title">歌词反查候选（点击任一候选立即全网搜播）</div>
+        <div class="candidates-list" id="lyricCandidatesList"></div>
+      </section>
+
+      <!-- 曲目列表 / 拖放主区域 -->
+      <section class="content-scroll" id="contentScroll">
+        <div class="dropzone" id="localDropzone" hidden>
+          <div class="dropzone-title">将本机音频（MP3/FLAC/WAV/M4A）与同名 .lrc 歌词拖放到这里</div>
+          <div class="dropzone-sub">仅在当前浏览器内存临时播放，不上传服务器；也可随时对单首点击“存至 110”持久化入库</div>
+        </div>
+
+        <div class="track-head" id="trackHead" hidden>
+          <span>#</span>
+          <span>曲目 / 歌手</span>
+          <span class="col-album">专辑</span>
+          <span class="col-meta">格式 · 时长</span>
+          <span class="col-source">来源</span>
+          <span class="col-actions">操作</span>
+        </div>
+
+        <ul class="track-list" id="trackList"></ul>
+
+        <div class="empty-state" id="emptyState">
+          <div class="empty-title" id="emptyTitle">输入歌名、歌手或歌词片段开始搜索</div>
+          <div class="empty-sub" id="emptySub">默认启用 4 个国内免登录主力源，结果逐条流式返回；点击顶部“选择音乐源”可按需开启全部 46 个免登录源。</div>
+        </div>
+      </section>
+
+      <!-- 纯歌词沉浸播放视图（纯深色干净背景，无封面背景，无 MV） -->
+      <section class="lyrics-stage" id="lyricsStage" hidden aria-label="纯歌词播放界面">
+        <div class="stage-top">
+          <button type="button" class="pill-btn" id="closeStageBtn">↓ 返回列表</button>
+          <div class="stage-actions" id="stageActions"></div>
+        </div>
+        <div class="stage-body">
+          <div class="stage-info">
+            <div class="stage-title" id="stageTitle">未在播放</div>
+            <div class="stage-artist" id="stageArtist">选择一首歌曲开始播放</div>
+            <div class="stage-meta" id="stageMeta"></div>
+            <div class="stage-buttons">
+              <button type="button" class="pill-btn" id="stageAddPlaylistBtn" hidden>+ 加入歌单</button>
+              <button type="button" class="pill-btn" id="stageDownloadBtn" hidden>下载到 110</button>
+              <button type="button" class="pill-btn" id="stageFetchLyricBtn" hidden>在线补歌词</button>
+              <button type="button" class="pill-btn" id="stageEditLyricBtn" hidden>编辑/上传歌词</button>
+            </div>
+          </div>
+          <div class="stage-lyrics-wrap">
+            <div class="stage-lyrics" id="stageLyrics">
+              <div class="lyric-empty">暂无歌词</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 底部常驻播放控制栏 -->
+  <footer class="player-bar" id="playerBar">
+    <button type="button" class="now-playing" id="toggleStageBtn" title="展开/收起纯歌词播放界面">
+      <div class="np-badge" id="npBadge">词</div>
+      <div class="np-info">
+        <div class="np-title" id="npTitle">未在播放</div>
+        <div class="np-artist" id="npArtist">点击曲目开始纯音频播放</div>
+      </div>
+    </button>
+
+    <div class="player-center">
+      <div class="transport">
+        <button type="button" class="ctrl-btn" id="modeBtn" title="切换播放模式">列表循环</button>
+        <button type="button" class="ctrl-btn icon" id="prevBtn" aria-label="上一首">⏮</button>
+        <button type="button" class="ctrl-btn play-btn" id="playBtn" aria-label="播放或暂停">▶</button>
+        <button type="button" class="ctrl-btn icon" id="nextBtn" aria-label="下一首">⏭</button>
+        <button type="button" class="ctrl-btn" id="lyricQuickBtn" title="打开纯歌词界面">歌词</button>
+      </div>
+      <div class="seek-row">
+        <span class="time-label" id="curTime">0:00</span>
+        <div class="slider-track" id="seekTrack" role="slider" aria-label="播放进度" tabindex="0">
+          <div class="slider-fill" id="seekFill"></div>
+          <div class="slider-thumb" id="seekThumb"></div>
+        </div>
+        <span class="time-label" id="durTime">0:00</span>
+      </div>
+    </div>
+
+    <div class="player-right">
+      <div class="vol-wrap">
+        <button type="button" class="ctrl-btn icon" id="muteBtn" aria-label="静音切换">🔊</button>
+        <div class="slider-track vol-track" id="volTrack" role="slider" aria-label="音量" tabindex="0">
+          <div class="slider-fill" id="volFill"></div>
+        </div>
+      </div>
+      <button type="button" class="pill-btn small" id="queueToggleBtn">队列 <span id="queueCount">0</span></button>
+      <button type="button" class="pill-btn small" id="dlToggleBtn">下载 <span id="dlCount">0</span></button>
+    </div>
+  </footer>
+
+  <!-- 右侧抽屉：播放队列 -->
+  <aside class="side-drawer" id="queueDrawer" hidden>
+    <div class="drawer-head">
+      <strong>当前播放队列</strong>
+      <div>
+        <button type="button" class="mini-btn" id="clearQueueBtn">清空</button>
+        <button type="button" class="icon-btn" id="closeQueueBtn" aria-label="关闭队列">✕</button>
+      </div>
+    </div>
+    <ul class="drawer-list" id="queueList"></ul>
+  </aside>
+
+  <!-- 右侧抽屉：下载任务进度 -->
+  <aside class="side-drawer" id="dlDrawer" hidden>
+    <div class="drawer-head">
+      <strong>下载进度（自动保存至 /mp3）</strong>
+      <button type="button" class="icon-btn" id="closeDlBtn" aria-label="关闭下载面板">✕</button>
+    </div>
+    <ul class="drawer-list" id="dlList"></ul>
+  </aside>
+
+  <!-- 自定义深色弹窗：50 个免登录音乐源分组选择器 -->
+  <dialog class="app-dialog wide" id="sourceDialog">
+    <div class="dialog-head">
+      <div>
+        <h2>选择免登录音乐源（最多同时选 10 个）</h2>
+        <p class="dialog-sub">国内源自动直连跳过 1087 代理；海外源走 1087 代理；已剔除全部需登录平台。</p>
+      </div>
+      <button type="button" class="icon-btn" id="closeSourceDialogBtn" aria-label="关闭">✕</button>
+    </div>
+    <div class="dialog-toolbar">
+      <input type="text" id="sourceFilterInput" class="text-input" placeholder="筛选音乐源名称…">
+      <button type="button" class="pill-btn small" id="resetDefaultSourcesBtn">恢复默认 4 源</button>
+      <button type="button" class="pill-btn small" id="clearSourcesBtn">清空勾选</button>
+      <span class="status-text" id="dialogSourceCounter">已选 4 / 10</span>
+    </div>
+    <div class="source-groups-body" id="sourceGroupsBody"></div>
+    <div class="dialog-foot">
+      <button type="button" class="primary-btn" id="confirmSourcesBtn">确认生效</button>
+    </div>
+  </dialog>
+
+  <!-- 自定义深色弹窗：新建/编辑歌单 -->
+  <dialog class="app-dialog" id="playlistDialog">
+    <div class="dialog-head">
+      <h2 id="playlistDialogTitle">新建歌单</h2>
+      <button type="button" class="icon-btn" id="closePlaylistDialogBtn" aria-label="关闭">✕</button>
+    </div>
+    <form id="playlistForm" class="dialog-form">
+      <label class="field-label">歌单名称
+        <input type="text" id="playlistNameInput" class="text-input" maxlength="120" required placeholder="例如：深夜听歌 / 经典收藏">
+      </label>
+      <label class="field-label">简介（可选）
+        <input type="text" id="playlistDescInput" class="text-input" maxlength="500" placeholder="简单备注歌单风格">
+      </label>
+      <div class="dialog-foot">
+        <button type="button" class="pill-btn" id="cancelPlaylistDialogBtn">取消</button>
+        <button type="submit" class="primary-btn">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 自定义深色弹窗：添加到歌单 -->
+  <dialog class="app-dialog" id="addToPlaylistDialog">
+    <div class="dialog-head">
+      <h2 id="addToPlaylistTitle">加入歌单</h2>
+      <button type="button" class="icon-btn" id="closeAddPlDialogBtn" aria-label="关闭">✕</button>
+    </div>
+    <div class="picker-list" id="addToPlaylistList"></div>
+    <div class="dialog-foot">
+      <button type="button" class="pill-btn" id="quickCreatePlBtn">+ 新建歌单</button>
+      <button type="button" class="pill-btn" id="cancelAddPlBtn">关闭</button>
+    </div>
+  </dialog>
+
+  <!-- 自定义深色弹窗：编辑/上传 .lrc 歌词 -->
+  <dialog class="app-dialog wide" id="lyricEditorDialog">
+    <div class="dialog-head">
+      <h2 id="lyricEditorTitle">编辑 / 导入歌词</h2>
+      <button type="button" class="icon-btn" id="closeLyricEditorBtn" aria-label="关闭">✕</button>
+    </div>
+    <div class="dialog-toolbar">
+      <button type="button" class="pill-btn small" id="importLrcFileBtn">从本地导入 .lrc 文件</button>
+      <input type="file" id="importLrcFileInput" accept=".lrc,.txt" hidden>
+      <span class="status-text">保存后同步写入 /mp3 同名 .lrc 并重建模糊搜索索引</span>
+    </div>
+    <textarea id="lyricTextarea" class="lyric-textarea" rows="14" placeholder="[00:00.00] 粘贴或导入 LRC 歌词内容…"></textarea>
+    <div class="dialog-foot">
+      <button type="button" class="pill-btn" id="cancelLyricEditorBtn">取消</button>
+      <button type="button" class="primary-btn" id="saveLyricEditorBtn">保存歌词</button>
+    </div>
+  </dialog>
+
+  <!-- 自定义深色弹窗：通用确认框（零原生 confirm） -->
+  <dialog class="app-dialog" id="confirmDialog">
+    <h2 id="confirmTitle">确认操作</h2>
+    <p class="confirm-text" id="confirmText"></p>
+    <div class="dialog-foot">
+      <button type="button" class="pill-btn" id="confirmCancelBtn">取消</button>
+      <button type="button" class="primary-btn danger" id="confirmOkBtn">确认继续</button>
+    </div>
+  </dialog>
+
+  <audio id="audio" preload="metadata"></audio>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/music/static/app.js"></script>
+</body>
+</html>

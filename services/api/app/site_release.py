@@ -5,8 +5,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import tarfile
 import tempfile
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -46,30 +48,245 @@ async def log_line(job,line):
     await asyncio.to_thread(query,'INSERT INTO frontend_deploy_logs(job_id,line) VALUES(%s,%s)',(job,line[:4000]))
 
 
-def source(project,work,job_id=None):
-    """用 110 的 GitHub SSH 身份在一次性取源容器拉取固定分支，支持随时响应停止并强删取源容器。"""
+DEFAULT_GIT_SSH_PROXY = 'http://127.0.0.1:1087'
+
+# 在一次性 node:18 取源容器内通过内置 Node.js 建立 HTTP CONNECT / SOCKS5 隧道供 SSH ProxyCommand 使用。
+_SSH_PROXY_JS = r"""
+const net = require('net');
+const [scheme, pHost, pPortRaw, tHost, tPortRaw] = process.argv.slice(2);
+const pPort = Number(pPortRaw);
+const tPort = Number(tPortRaw);
+if (!pHost || !Number.isInteger(pPort) || pPort <= 0 || !tHost || !Number.isInteger(tPort) || tPort <= 0) {
+  process.stderr.write('ssh-proxy: invalid proxy or target address\n');
+  process.exit(1);
+}
+process.stdin.pause();
+const sock = net.connect({ host: pHost, port: pPort });
+sock.setNoDelay(true);
+let done = false;
+const fail = (msg) => {
+  if (done) return;
+  done = true;
+  clearTimeout(timer);
+  if (msg) process.stderr.write(`ssh-proxy: ${msg}\n`);
+  sock.destroy();
+  process.exit(1);
+};
+const timer = setTimeout(() => fail('proxy handshake timeout'), 15000);
+const finishOk = () => {
+  process.stdin.pause();
+  if (process.stdout.writableLength === 0) {
+    process.exit(0);
+  } else {
+    process.stdout.once('drain', () => process.exit(0));
+    setTimeout(() => process.exit(0), 500);
+  }
+};
+sock.on('error', (err) => {
+  if (!done) fail(err.message);
+  else finishOk();
+});
+sock.on('close', () => {
+  if (!done) {
+    fail('proxy closed before tunnel established');
+  } else {
+    finishOk();
+  }
+});
+process.stdout.on('error', () => { sock.destroy(); process.exit(0); });
+process.stdin.on('error', () => { sock.destroy(); });
+
+function startPipe(extra) {
+  clearTimeout(timer);
+  done = true;
+  if (extra && extra.length) process.stdout.write(extra);
+  sock.pipe(process.stdout, { end: false });
+  process.stdin.pipe(sock);
+  process.stdin.on('end', () => {
+    setTimeout(() => { sock.destroy(); finishOk(); }, 2000).unref();
+  });
+}
+
+if (scheme === 'socks5') {
+  let stage = 0;
+  let buf = Buffer.alloc(0);
+  sock.on('connect', () => sock.write(Buffer.from([0x05, 0x01, 0x00])));
+  const onData = (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    if (stage === 0) {
+      if (buf.length < 2) return;
+      if (buf[0] !== 0x05 || buf[1] !== 0x00) return fail('socks5 auth failed');
+      buf = buf.subarray(2);
+      stage = 1;
+      const hb = Buffer.from(tHost, 'utf8');
+      if (hb.length > 255) return fail('target host too long');
+      const req = Buffer.alloc(7 + hb.length);
+      req[0] = 0x05; req[1] = 0x01; req[2] = 0x00; req[3] = 0x03; req[4] = hb.length;
+      hb.copy(req, 5);
+      req.writeUInt16BE(tPort, 5 + hb.length);
+      sock.write(req);
+    }
+    if (stage === 1) {
+      if (buf.length < 4) return;
+      if (buf[0] !== 0x05 || buf[1] !== 0x00) return fail(`socks5 connect failed (${buf[1]})`);
+      let need = 0;
+      if (buf[3] === 0x01) need = 10;
+      else if (buf[3] === 0x04) need = 22;
+      else if (buf[3] === 0x03) {
+        if (buf.length < 5) return;
+        need = 7 + buf[4];
+      } else {
+        return fail('socks5 unknown address type');
+      }
+      if (buf.length < need) return;
+      const extra = buf.subarray(need);
+      sock.off('data', onData);
+      startPipe(extra);
+    }
+  };
+  sock.on('data', onData);
+} else {
+  let buf = Buffer.alloc(0);
+  const target = `${tHost}:${tPort}`;
+  sock.on('connect', () => {
+    sock.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\nProxy-Connection: Keep-Alive\r\n\r\n`);
+  });
+  const onData = (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    const idx = buf.indexOf('\r\n\r\n');
+    if (idx === -1) {
+      if (buf.length > 16384) fail('proxy response header too large');
+      return;
+    }
+    const statusLine = buf.subarray(0, idx).toString('latin1').split('\r\n', 1)[0];
+    if (!/^HTTP\/1\.[01]\s+200\b/.test(statusLine)) {
+      return fail(`proxy rejected: ${statusLine}`);
+    }
+    const extra = buf.subarray(idx + 4);
+    sock.off('data', onData);
+    startPipe(extra);
+  };
+  sock.on('data', onData);
+}
+""".strip()
+
+
+def resolve_git_ssh_proxy() -> tuple[str, str, int] | None:
+    """解析 Git SSH 使用的本机 Xray 代理地址（默认 http://127.0.0.1:1087）；设为 direct/none/off 时禁用。"""
+    raw = os.getenv('DEPLOY_GIT_SSH_PROXY')
+    if raw is None:
+        raw = (
+            os.getenv('HTTPS_PROXY')
+            or os.getenv('https_proxy')
+            or os.getenv('HTTP_PROXY')
+            or os.getenv('http_proxy')
+            or DEFAULT_GIT_SSH_PROXY
+        )
+    text = raw.strip()
+    if not text or text.lower() in ('direct', 'none', 'off', 'false', '0'):
+        return None
+    if '://' not in text:
+        text = 'http://' + text
+    parsed = urlsplit(text)
+    scheme = (parsed.scheme or 'http').lower()
+    if scheme in ('socks5h', 'socks'):
+        scheme = 'socks5'
+    if scheme not in ('http', 'socks5'):
+        return None
+    host = (parsed.hostname or '').strip()
+    port = parsed.port
+    if not host or not re.fullmatch(r'[a-zA-Z0-9._-]+', host) or not port or not (1 <= port <= 65535):
+        return None
+    return scheme, host, port
+
+
+def is_proxy_reachable(host: str, port: int, timeout: float = 1.5) -> bool:
+    """快速探测本机 Xray 代理端口是否正在监听，避免代理未启动时无效等待。"""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def build_git_ssh_command(proxy: tuple[str, str, int] | None) -> str:
+    """构造一次性取源容器的 GIT_SSH_COMMAND，有代理时通过 node /tmp/ssh-proxy.js 隧道连接。"""
+    base = (
+        'ssh -F /dev/null -i /identity -o BatchMode=yes -o IdentitiesOnly=yes '
+        '-o StrictHostKeyChecking=yes -o UserKnownHostsFile=/known_hosts '
+        '-o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3'
+    )
+    if not proxy:
+        return base
+    scheme, host, port = proxy
+    return f'{base} -o ProxyCommand="node /tmp/ssh-proxy.js {scheme} {host} {port} %h %p"'
+
+
+def _plan_source_attempts() -> list[tuple[str, str, int] | None]:
+    """生成三次取源连接计划：Xray 代理可达时前两次走代理、第三次直连兜底；代理未监听时直接三次直连。"""
+    proxy = resolve_git_ssh_proxy()
+    if proxy and is_proxy_reachable(proxy[1], proxy[2]):
+        return [proxy, proxy, None]
+    return [None, None, None]
+
+
+def _read_container_tail(docker, path: str) -> str:
+    """读取失败取源容器的最后几行输出，便于在部署日志中快速定位网络或认证错误。"""
+    try:
+        res = docker.get(path + '/logs', params={'stdout': '1', 'stderr': '1', 'tail': '8'})
+        if not res.is_success:
+            return ''
+        # Docker 非 TTY 容器日志每帧带 8 字节头，剥离不可打印控制字符后提取可读文本。
+        raw = res.content
+        chunks = []
+        pos = 0
+        while pos + 8 <= len(raw) and raw[pos] in (0, 1, 2) and raw[pos + 1:pos + 4] == b'\x00\x00\x00':
+            size = int.from_bytes(raw[pos + 4:pos + 8], 'big')
+            pos += 8
+            chunks.append(raw[pos:pos + size])
+            pos += size
+        text = (b''.join(chunks) if chunks else raw).decode('utf-8', 'replace')
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        return ' | '.join(lines[-3:])[:400]
+    except Exception:
+        return ''
+
+
+def source(project,work,job_id=None,log=None):
+    """用 110 的 GitHub SSH 身份在一次性取源容器拉取固定分支：优先经 Xray 代理，失败时自动回退直连，并支持随时停止。"""
     repo,branch,_=SITES[project]
     if work.parent != Path('/builds') or not re.fullmatch(r'\.deploy-[a-zA-Z0-9_-]+',work.name):
         raise ValueError('无效的取源工作目录')
     ACTIVE_JOBS.check_cancelled(job_id)
-    script = ('git init -q /tmp/repo && cd /tmp/repo && '
-              'git fetch --quiet --depth=1 "$1" "refs/heads/$2" && '
+    script = ('if [ -n "${SSH_PROXY_SCRIPT:-}" ]; then printf "%s" "$SSH_PROXY_SCRIPT" > /tmp/ssh-proxy.js; fi && '
+              'git init -q /tmp/repo && cd /tmp/repo && '
+              'git fetch --quiet --no-tags --depth=1 "$1" "refs/heads/$2" && '
               'git archive --prefix=source/ --format=tar.gz -o /output/source.tgz FETCH_HEAD && '
               'git rev-parse FETCH_HEAD > /output/revision')
-    config = {
-        'Image':'node:18',
-        'Entrypoint':['timeout','-k','5','120','sh','-ec'],
-        'Cmd':[script,'git-source',f'git@github.com:gaara-xu/{repo}.git',branch],
-        'Env':['GIT_TERMINAL_PROMPT=0','GIT_SSH_COMMAND=ssh -F /dev/null -i /identity -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/known_hosts -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3'],
-        'HostConfig':{'NetworkMode':'host','ReadonlyRootfs':True,'Tmpfs':{'/tmp':'rw,nosuid,nodev'},
-                      'Binds':['/root/.ssh/id_rsa:/identity:ro','/root/.ssh/known_hosts:/known_hosts:ro',
-                               f'/gaara/Code/staticPage/{work.name}:/output:rw'],
-                      'LogConfig':{'Type':'json-file','Config':{'max-size':'19m','max-file':'1'}}}}
+    attempts = _plan_source_attempts()
     transport=httpx.HTTPTransport(uds='/var/run/docker.sock')
     last_code=1
     with httpx.Client(transport=transport,base_url='http://docker',trust_env=False,timeout=150) as docker:
-        for attempt in range(1,4):
+        for idx, proxy in enumerate(attempts, start=1):
             ACTIVE_JOBS.check_cancelled(job_id)
+            mode_desc = f'SSH 经 Xray 代理 {proxy[0]}://{proxy[1]}:{proxy[2]}' if proxy else 'SSH 直连'
+            if log:
+                log(f'第 {idx}/{len(attempts)} 次拉取源码（{mode_desc}）')
+            env = [
+                'GIT_TERMINAL_PROMPT=0',
+                'GIT_SSH_COMMAND=' + build_git_ssh_command(proxy),
+            ]
+            if proxy:
+                env.append('SSH_PROXY_SCRIPT=' + _SSH_PROXY_JS)
+            config = {
+                'Image':'node:18',
+                'Entrypoint':['timeout','-k','5','120','sh','-ec'],
+                'Cmd':[script,'git-source',f'git@github.com:gaara-xu/{repo}.git',branch],
+                'Env':env,
+                'HostConfig':{'NetworkMode':'host','ReadonlyRootfs':True,'Tmpfs':{'/tmp':'rw,nosuid,nodev'},
+                              'Binds':['/root/.ssh/id_rsa:/identity:ro','/root/.ssh/known_hosts:/known_hosts:ro',
+                                       f'/gaara/Code/staticPage/{work.name}:/output:rw'],
+                              'LogConfig':{'Type':'json-file','Config':{'max-size':'19m','max-file':'1'}}}}
             created=docker.post('/containers/create',json=config)
             created.raise_for_status()
             cid=created.json()['Id']
@@ -87,12 +304,18 @@ def source(project,work,job_id=None):
                 if last_code==0:
                     break
                 ACTIVE_JOBS.check_cancelled(job_id)
+                if log:
+                    detail = _read_container_tail(docker, path)
+                    msg = f'第 {idx}/{len(attempts)} 次拉取失败（退出码 {last_code}，{mode_desc}）'
+                    if detail:
+                        msg += f'：{detail}'
+                    log(msg)
             finally:
                 ACTIVE_JOBS.remove_container(job_id,cid)
                 removed=docker.delete(path,params={'force':'1','v':'1'})
                 if removed.status_code != 404:
                     removed.raise_for_status()
-            if attempt==3:
+            if idx==len(attempts):
                 raise RuntimeError('SSH 获取 '+repo+'/'+branch+' 失败')
     ACTIVE_JOBS.check_cancelled(job_id)
     revision=(work/'revision').read_text().strip()
@@ -222,10 +445,14 @@ async def run(row):
     """取固定分支后按项目交给 Java 容器或前端静态目录发布流程，各阶段检查停止信号。"""
     project,job=row['project'],row['id']
     ACTIVE_JOBS.check_cancelled(job)
+    def sync_log(line):
+        """在同步取源线程中将连接方式与失败摘要写入部署日志表。"""
+        query('INSERT INTO frontend_deploy_logs(job_id,line) VALUES(%s,%s)', (job, line[:4000]))
+
     with tempfile.TemporaryDirectory(dir="/builds",prefix=".deploy-") as tmp,tempfile.TemporaryDirectory() as backup:
         work=Path(tmp)
         await log_line(job,'获取分支源码')
-        revision=await asyncio.to_thread(source,project,work,job)
+        revision=await asyncio.to_thread(source,project,work,job,sync_log)
         ACTIVE_JOBS.check_cancelled(job)
         await asyncio.to_thread(query,'UPDATE frontend_deploy_jobs SET revision=%s WHERE id=%s',(revision,job))
         await log_line(job,f'源码已获取（{revision[:7]}），开始后续构建')

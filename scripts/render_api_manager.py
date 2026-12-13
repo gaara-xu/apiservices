@@ -36,7 +36,7 @@ def render(title, address, spec, external):
     rows=[]
     grouped={'定时任务':[], '服务维护':[], 'Docker 管理':[], '语音服务':[], '音乐服务':[], '接口统计':[]}
     for path, methods in spec['paths'].items():
-        if (title == '110 服务' and path.startswith('/voice/') and path != '/voice/registration' or path in EXTERNAL[title] or path.startswith(('/api/v1/agent-chat/', '/api/v1/music/', '/task/', '/deploy/', '/docker/', '/stats/api/'))) != external:
+        if (title == '110 服务' and path.startswith('/voice/') and path != '/voice/registration' or path in EXTERNAL[title] or path.startswith(('/api/v1/home-assistant/air-conditioner/', '/api/v1/agent-chat/', '/api/v1/music/', '/task/', '/deploy/', '/docker/', '/stats/api/'))) != external:
             continue
         for method, op in methods.items():
             fields=[]

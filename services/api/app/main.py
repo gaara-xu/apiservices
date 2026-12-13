@@ -54,6 +54,7 @@ app.include_router(queue_router)
 app.include_router(cleanup_router)
 from .image_preference.resources import router as resources_router
 app.include_router(resources_router)
+from .air_conditioner import router as ac_router
 from .humidifier import router as humidifier_router
 from .host_metrics import router as metrics_router
 from .vpn_control import router as vpn_router
@@ -76,6 +77,7 @@ app.include_router(task_scheduler.router)
 app.include_router(metrics_router)
 app.include_router(vpn_router)
 app.include_router(humidifier_router)
+app.include_router(ac_router)
 app.include_router(image_router)
 app.include_router(ai_router)
 

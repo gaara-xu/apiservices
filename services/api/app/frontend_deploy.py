@@ -4,8 +4,9 @@ import json
 from typing import Literal
 
 import pymysql
-from fastapi import APIRouter, HTTPException, Header, Query
+from fastapi import APIRouter, HTTPException, Header, Query, Response
 from fastapi.responses import StreamingResponse
+from .deploy_stop import ACTIVE_JOBS, ACTIVE_STATES, TERMINAL_STATES
 from .task_scheduler import transaction
 from .site_release import trim_history, KEEP_RECENT_JOBS
 
@@ -56,15 +57,74 @@ def job(job_id:int):
         return row
 
 
+def _stop_locked_job(cur, row):
+    """在已加行锁的事务内处理部署停止状态流转，返回 (HTTP状态码, 响应体, 是否需触发异步中止)。"""
+    job_id = row['id']
+    project = row['project']
+    state = row['state']
+    if state == 'queued':
+        cur.execute(
+            "UPDATE frontend_deploy_jobs SET state='stopped',active_project=NULL,finished_at=NOW() WHERE id=%s",
+            (job_id,),
+        )
+        cur.execute(
+            'INSERT INTO frontend_deploy_logs(job_id,line) VALUES(%s,%s)',
+            (job_id, '用户已手动停止排队中的部署任务'),
+        )
+        return 200, {'job_id': job_id, 'project': project, 'state': 'stopped', 'already_stopped': False}, False
+    if state == 'running':
+        cur.execute("UPDATE frontend_deploy_jobs SET state='stopping' WHERE id=%s", (job_id,))
+        cur.execute(
+            'INSERT INTO frontend_deploy_logs(job_id,line) VALUES(%s,%s)',
+            (job_id, '收到停止部署请求，正在中止构建并清理残留'),
+        )
+        return 202, {'job_id': job_id, 'project': project, 'state': 'stopping', 'already_stopped': False}, True
+    if state == 'stopping':
+        return 202, {'job_id': job_id, 'project': project, 'state': 'stopping', 'already_stopped': False}, True
+    if state == 'stopped':
+        return 200, {'job_id': job_id, 'project': project, 'state': 'stopped', 'already_stopped': True}, False
+    raise HTTPException(409, '已完成的部署任务无法停止')
+
+
+@router.post('/jobs/{job_id}/stop', status_code=202)
+def stop_job(job_id: int, response: Response):
+    """停止指定部署任务：排队中立即转为 stopped 并释放项目锁，运行中转为 stopping 并异步中止构建与清理残留。"""
+    with transaction() as cur:
+        cur.execute('SELECT id,project,state FROM frontend_deploy_jobs WHERE id=%s FOR UPDATE', (job_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, '部署任务不存在')
+        status_code, payload, need_abort = _stop_locked_job(cur, row)
+    if need_abort:
+        ACTIVE_JOBS.trigger_abort(payload['job_id'], payload['project'])
+    response.status_code = status_code
+    return payload
+
+
+@router.post('/projects/{project}/stop', status_code=202)
+def stop_project_job(project: Project, response: Response):
+    """停止指定项目当前正在排队或构建中的活动部署任务；无进行中任务返回 409。"""
+    with transaction() as cur:
+        cur.execute('SELECT id,project,state FROM frontend_deploy_jobs WHERE active_project=%s FOR UPDATE', (project,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(409, '该项目当前没有进行中的部署任务')
+        status_code, payload, need_abort = _stop_locked_job(cur, row)
+    if need_abort:
+        ACTIVE_JOBS.trigger_abort(payload['job_id'], payload['project'])
+    response.status_code = status_code
+    return payload
+
+
 @router.delete('/jobs/{job_id}')
 def delete_job(job_id:int):
-    """删除单条已结束的部署任务及其全部构建日志；排队或构建中返回 409。"""
+    """删除单条已结束（succeeded/failed/stopped）的部署任务及其全部构建日志；排队、构建或停止中返回 409。"""
     with transaction() as cur:
         cur.execute('SELECT state FROM frontend_deploy_jobs WHERE id=%s FOR UPDATE',(job_id,))
         row=cur.fetchone()
         if not row:
             raise HTTPException(404,'部署任务不存在')
-        if row['state'] in ('queued','running'):
+        if row['state'] in ACTIVE_STATES:
             raise HTTPException(409,'进行中的部署任务不可删除')
         cur.execute('DELETE FROM frontend_deploy_logs WHERE job_id=%s',(job_id,))
         deleted_logs=cur.rowcount
@@ -74,9 +134,9 @@ def delete_job(job_id:int):
 
 @router.delete('/jobs')
 def clear_jobs(project: Project):
-    """清空指定项目所有已结束（succeeded/failed）的部署记录与构建日志，保留进行中任务。"""
+    """清空指定项目所有已结束（succeeded/failed/stopped）的部署记录与构建日志，保留进行中任务。"""
     with transaction() as cur:
-        cur.execute("SELECT id FROM frontend_deploy_jobs WHERE project=%s AND state IN ('succeeded','failed') FOR UPDATE",(project,))
+        cur.execute("SELECT id FROM frontend_deploy_jobs WHERE project=%s AND state IN ('succeeded','failed','stopped') FOR UPDATE",(project,))
         ids=[row['id'] for row in cur.fetchall()]
         if not ids:
             return {'project':project,'deleted_jobs':0,'deleted_logs':0}
@@ -92,14 +152,17 @@ def log_page(job_id,after):
     """读取同一快照中的状态与增量日志。"""
     with transaction() as cur:
         cur.execute('SELECT state FROM frontend_deploy_jobs WHERE id=%s',(job_id,))
-        state=cur.fetchone()['state']
+        row=cur.fetchone()
+        if not row:
+            return 'stopped',[]
+        state=row['state']
         cur.execute('SELECT id,line FROM frontend_deploy_logs WHERE job_id=%s AND id>%s ORDER BY id LIMIT 100',(job_id,after))
         return state,cur.fetchall()
 
 
 @router.get('/jobs/{job_id}/stream')
 async def stream(job_id:int,after:int=Query(0,ge=0),last_event_id:int=Header(0,ge=0)):
-    """SSE 订阅 log 和 done 事件，按 after 或 Last-Event-ID 续读，客户端收到 done 后关闭。"""
+    """SSE 订阅 log 和 done 事件，按 after 或 Last-Event-ID 续读，任务进入终态（succeeded/failed/stopped）后关闭。"""
     await asyncio.to_thread(job,job_id)
     async def frames():
         """回放持久化日志并在任务结束后推送终态。"""
@@ -110,7 +173,7 @@ async def stream(job_id:int,after:int=Query(0,ge=0),last_event_id:int=Header(0,g
                 cursor=row['id']
                 yield f"id: {cursor}\nevent: log\ndata: {json.dumps(row)}\n\n"
             if len(rows)<100:
-                if state in ('succeeded','failed'):
+                if state in TERMINAL_STATES:
                     yield 'event: done\ndata: '+json.dumps({'state':state})+'\n\n'
                     return
                 yield ': keepalive\n\n'

@@ -23,6 +23,7 @@ IDS = {ENTITY, WATER_ENTITY, WATER_STATUS, DRY}
 listeners = set()
 worker = None
 latest = None
+drying_active = None
 
 
 def value(row):
@@ -40,7 +41,7 @@ def number(row):
 
 
 def snapshot(states, now=None):
-    """根据本轮关机或缺水的变化时间过滤上轮遗留的风干分钟。"""
+    """按本轮关机或缺水时间过滤旧倒计时，允许同一批上报的实体先后到达。"""
     device, water, level, dry = (states.get(k, {}) for k in (ENTITY, WATER_STATUS, WATER_ENTITY, DRY))
     power, water_state = value(device), value(water)
     low = None if water_state is None else water_state == 'Low-water'
@@ -50,7 +51,9 @@ def snapshot(states, now=None):
     eligible = power == 'off' or (power == 'on' and low and attrs.get('action') != 'humidifying')
     if eligible and dry.get('last_changed') and trigger.get('last_changed'):
         since = max(trigger['last_changed'], device['last_changed'])
-        if datetime.fromisoformat(dry['last_changed']) < datetime.fromisoformat(since):
+        dry_start = datetime.fromisoformat(dry['last_changed'].replace('Z', '+00:00'))
+        # 实测首条倒计时比关机早约 5 毫秒，允许两秒的上报乱序。
+        if (datetime.fromisoformat(since.replace('Z', '+00:00')) - dry_start).total_seconds() > 2:
             minutes = None
     else:
         minutes = None
@@ -77,29 +80,32 @@ def snapshot(states, now=None):
                 last_reported=device.get('last_reported') or device.get('last_updated'))
 
 
-def publish(data):
-    """缓存最新完整状态并唤醒所有看板；检测加湿器进入烘干或开始缺水的状态跃迁并触发全局语音提醒。"""
-    global latest
-    prev = latest
+def publish(data, raw_minutes=None):
+    """仅在进入烘干时播报一次，离线、读数过期及缺水变化均不重复触发。"""
+    global latest, drying_active
     if latest != data:
         latest = data
         for event in listeners:
             event.set()
-        if prev is not None:
-            try:
-                from .voice_maintenance import dispatch_voice_alert
-                prev_dry = (prev.get('drying_minutes') or 0) > 0
-                curr_dry = (data.get('drying_minutes') or 0) > 0
-                if not prev_dry and curr_dry:
-                    asyncio.create_task(asyncio.to_thread(
-                        dispatch_voice_alert, ['humidifier.drying', 'humidifier'], '加湿器已进入烘干模式'
-                    ))
-                if prev.get('low_water') is not True and data.get('low_water') is True:
-                    asyncio.create_task(asyncio.to_thread(
-                        dispatch_voice_alert, ['humidifier.low_water', 'humidifier'], '加湿器缺水，请及时加水'
-                    ))
-            except Exception:
-                pass
+    if not data['available']:
+        return
+    if drying_active is None:
+        # 初次连接时只建立基线，避免在烘干途中打开页面触发补播。
+        if raw_minutes is not None:
+            drying_active = raw_minutes > 0 and data['action'] != 'humidifying'
+        return
+    if data['stale']:
+        return
+    if data['drying_minutes']:
+        entering = drying_active is False
+        drying_active = True
+        if entering:
+            from .voice_maintenance import dispatch_voice_alert
+            asyncio.create_task(asyncio.to_thread(
+                dispatch_voice_alert, ['humidifier.drying', 'humidifier'], '加湿器已进入烘干模式'
+            ))
+    elif raw_minutes == 0 or (data['state'] == 'on' and data['action'] == 'humidifying' and not data['low_water']):
+        drying_active = False
 
 
 async def receive(ws):
@@ -108,7 +114,7 @@ async def receive(ws):
 
 
 async def subscribe():
-    """先订阅状态变化再获取快照，处理同一连接中快照之后的设备变化。"""
+    """先订阅再获取快照，同时传递原始倒计时以区分烘干结束和读数暂缺。"""
     headers = await asyncio.to_thread(authorization)
     async with connect('ws://127.0.0.1:8200/api/websocket', proxy=None, max_size=32*1024*1024) as ws:
         await receive(ws)
@@ -124,12 +130,12 @@ async def subscribe():
             if msg.get('id') == 2:
                 states = {r['entity_id']:r for r in msg['result'] if r['entity_id'] in IDS}
                 break
-        publish(snapshot(states))
+        publish(snapshot(states), number(states.get(DRY, {})))
         tick = asyncio.get_running_loop().time() + 5
         while True:
             remaining = tick - asyncio.get_running_loop().time()
             if remaining <= 0:
-                publish(snapshot(states))
+                publish(snapshot(states), number(states.get(DRY, {})))
                 tick = asyncio.get_running_loop().time() + 5
                 continue
             try:
@@ -139,7 +145,7 @@ async def subscribe():
             data = json.loads(raw).get('event', {}).get('data', {})
             if data.get('entity_id') in IDS:
                 states[data['entity_id']] = data.get('new_state') or {}
-                publish(snapshot(states))
+                publish(snapshot(states), number(states.get(DRY, {})))
 
 
 async def monitor():
@@ -161,13 +167,13 @@ def ensure_monitor():
 
 
 def maybe_stop_monitor():
-    """仅在看板连接与语音提醒订阅者均为空时，才停止加湿器监听并释放资源。"""
-    global worker, latest
+    """仅在看板连接与语音提醒订阅者均为空时，才停止加湿器监听并重置烘干状态。"""
+    global worker, latest, drying_active
     from .voice_maintenance import alert_subscribers
     if not listeners and not alert_subscribers:
         if worker is not None:
             worker.cancel()
-        worker = latest = None
+        worker = latest = drying_active = None
 
 
 async def frames():

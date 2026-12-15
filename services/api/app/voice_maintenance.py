@@ -33,7 +33,6 @@ SERVICE_CATALOG = [
     {'service': 'deploy.apiserver.succeeded', 'project': 'apiserver', 'name': '{alias} 部署完成', 'default_message': '{alias} 部署已经完成', 'default_alias': 'apiserver'},
     {'service': 'deploy.apiserver.failed', 'project': 'apiserver', 'name': '{alias} 部署失败', 'default_message': '{alias} 部署失败，请检查日志', 'default_alias': 'apiserver'},
     {'service': 'humidifier.drying', 'project': '', 'name': '加湿器进入烘干', 'default_message': '加湿器已进入烘干模式', 'default_alias': ''},
-    {'service': 'humidifier.low_water', 'project': '', 'name': '加湿器缺水提醒', 'default_message': '加湿器缺水，请及时加水', 'default_alias': ''},
 ]
 
 

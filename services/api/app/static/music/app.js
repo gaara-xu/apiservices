@@ -863,10 +863,16 @@ function watchDownloadTask(downloadId, songLabel) {
     if (d.status === 'downloading') st.textContent = '下载中';
     if (d.status === 'done') {
       bar.style.width = '100%';
-      st.textContent = d.ext ? `已存(${d.ext.toUpperCase()})` : '已存入 /mp3';
+      if (d.duplicate) {
+        st.textContent = '曲库已有';
+      } else if (d.upgraded) {
+        st.textContent = d.ext ? `已升级(${d.ext.toUpperCase()})` : '已升级音质';
+      } else {
+        st.textContent = d.ext ? `已存(${d.ext.toUpperCase()})` : '已存入 /mp3';
+      }
       sp.innerHTML = `<a href="${esc(d.download_url)}" download>存到本机</a>`;
       es.close();
-      showToast(`已保存至 110 曲库：${d.name || songLabel}`);
+      showToast(d.duplicate ? `曲库已存在唯一文件：${d.name || songLabel}` : `已保存至 110 曲库：${d.name || songLabel}`);
       refreshLibrary(state.view === 'library' ? $('#searchInput').value : '');
       loadPlaylists();
     }

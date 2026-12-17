@@ -243,6 +243,91 @@ class MusicChartsTests(unittest.TestCase):
         self.assertTrue(any(f.endswith('.mp3') for f in mp3_files))
         self.assertTrue(any(f.endswith('.lrc') for f in mp3_files))
 
+    def test_download_immediately_deletes_preview_cache_and_keeps_disk_file_unique(self):
+        """点击下载瞬间立即删除该歌试听缓存；磁盘下载音源保持唯一（同质复用、高品原地升级并删旧文件）。"""
+        charts = self.client.get('/api/v1/music/charts').json()['charts']
+        # 网易云热歌榜与飙升榜榜首同为《成全 - 江辰》，测试双榜试听缓存一次清净
+        hot_item = charts[2]['items'][0]
+        soar_item = charts[3]['items'][0]
+        pdir = self.state_root / 'tmp' / 'preview'
+        pdir.mkdir(parents=True, exist_ok=True)
+        prev_hot_mp3 = pdir / f"netease_hot_{hot_item['item_id']}.mp3"
+        prev_hot_lrc = pdir / f"netease_hot_{hot_item['item_id']}.lrc"
+        prev_soar_mp3 = pdir / f"netease_soar_{soar_item['item_id']}.mp3"
+        prev_other = pdir / 'kuwo_hot_unrelated123.mp3'
+        for p in (prev_hot_mp3, prev_hot_lrc, prev_soar_mp3, prev_other):
+            p.write_bytes(b'PREVIEW_CACHE')
+
+        # 1. 点击排行榜下载瞬间（不执行后台下载函数体）应立即清除对应试听文件，保留无关歌曲试听缓存
+        with mock.patch('app.music_player._run_chart_download_task'):
+            r_dl = self.client.post('/api/v1/music/charts/download', json={
+                'chart_id': 'netease_hot',
+                'item_id': hot_item['item_id'],
+            })
+        self.assertEqual(r_dl.status_code, 202)
+        self.assertGreaterEqual(r_dl.json()['removed_preview_files'], 2)
+        self.assertFalse(prev_hot_mp3.exists())
+        self.assertFalse(prev_hot_lrc.exists())
+        if hot_item['song_name'] == soar_item['song_name']:
+            self.assertFalse(prev_soar_mp3.exists())
+        self.assertTrue(prev_other.exists())
+
+        # 2. 首次下载标准 MP3 并加入歌单 + 收藏
+        pl = self.client.post('/api/v1/music/playlists', json={'name': '当前在听'}).json()
+        cand_mp3 = [{
+            'source_id': 'MiguMusicClient', 'source_short': '咪咕', 'region': 'cn',
+            'url': 'https://example.test/v1.mp3', 'ext': 'mp3', 'size_bytes': 4096,
+            'lyric': '[00:01.00]旧歌词\n', 'headers': {}, 'cookies': {}, 'match_score': 95.0, 'quality_score': (2, 4096),
+        }]
+        with mock.patch('app.music_player.resolve_best_quality_candidates', return_value=cand_mp3), \
+             mock.patch('app.music_player._stream_download_to_part', side_effect=lambda c, p, on_progress=None: (p.write_bytes(b'M' * 4096), 4096)[1]):
+            music_player._run_chart_download_task('dl-u1', hot_item, [pl['id']])
+
+        rec1 = music_player.DOWNLOADS.get('dl-u1')
+        tid1 = rec1['track_id']
+        self.client.patch(f'/api/v1/music/library/{tid1}', json={'favorite': True, 'note': '保留备注'})
+        audio_files_1 = [p.name for p in self.mp3_root.iterdir() if not p.name.endswith('.lrc')]
+        self.assertEqual(len(audio_files_1), 1)
+        self.assertTrue(audio_files_1[0].endswith('.mp3'))
+
+        # 3. 再次下载同等 MP3 -> 复用已有唯一文件，不生成 (2) 或 (音源) 副本
+        with mock.patch('app.music_player.resolve_best_quality_candidates', return_value=cand_mp3), \
+             mock.patch('app.music_player._stream_download_to_part') as mock_stream_dup:
+            music_player._run_chart_download_task('dl-u2', hot_item, [])
+        mock_stream_dup.assert_not_called()
+        rec2 = music_player.DOWNLOADS.get('dl-u2')
+        self.assertTrue(rec2['duplicate'])
+        self.assertEqual(rec2['track_id'], tid1)
+        self.assertEqual([p.name for p in self.mp3_root.iterdir() if not p.name.endswith('.lrc')], audio_files_1)
+
+        # 4. 下载更高音质无损 FLAC -> 原地升级替换，旧 MP3 被删除，磁盘仍仅保留唯一 FLAC，原 track_id/歌单/收藏完好保留
+        cand_flac = [{
+            'source_id': 'KuwoMusicClient', 'source_short': '酷我', 'region': 'cn',
+            'url': 'https://example.test/v2.flac', 'ext': 'flac', 'size_bytes': 38_000_000,
+            'lyric': '[00:01.00]无损版歌词\n', 'headers': {}, 'cookies': {}, 'match_score': 95.0, 'quality_score': (4, 38_000_000),
+        }]
+        with mock.patch('app.music_player.resolve_best_quality_candidates', return_value=cand_flac), \
+             mock.patch('app.music_player._stream_download_to_part', side_effect=lambda c, p, on_progress=None: (p.write_bytes(b'F' * 8192), 8192)[1]):
+            music_player._run_chart_download_task('dl-u3', hot_item, [])
+
+        rec3 = music_player.DOWNLOADS.get('dl-u3')
+        self.assertTrue(rec3['upgraded'])
+        self.assertEqual(rec3['track_id'], tid1)
+        audio_files_3 = [p.name for p in self.mp3_root.iterdir() if not p.name.endswith('.lrc')]
+        self.assertEqual(len(audio_files_3), 1)
+        self.assertTrue(audio_files_3[0].endswith('.flac'))
+        detail = self.client.get(f'/api/v1/music/library/{tid1}').json()
+        self.assertTrue(detail['favorite'])
+        self.assertEqual(detail['note'], '保留备注')
+        self.assertEqual(detail['playlist_ids'], [pl['id']])
+        self.assertEqual(detail['ext'], 'flac')
+
+        # 5. 已有无损 FLAC 后再次点击下载 -> 直接短路复用，不再触发跨源搜索
+        with mock.patch('app.music_player.resolve_best_quality_candidates') as mock_resolve:
+            music_player._run_chart_download_task('dl-u4', hot_item, [])
+        mock_resolve.assert_not_called()
+        self.assertTrue(music_player.DOWNLOADS.get('dl-u4')['duplicate'])
+
     def test_frontend_renamed_to_home_with_charts_section(self):
         """验证前端导航已更名为首页（无 4榜 徽章）、榜单列表两列排布，符合合规约束。"""
         html = self.client.get('/music').text

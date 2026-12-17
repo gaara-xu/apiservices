@@ -77,7 +77,19 @@ class _FakeCursor:
         self._rows = []
         self.rowcount = 0
 
-        if s.startswith('SELECT id, source, title, artist, album, lyric_source FROM music_tracks WHERE rel_path_hash='):
+        if s.startswith('SELECT id, source, title, artist, album, lyric_source FROM music_tracks WHERE id='):
+            row = self.db.tracks.get(params[0])
+            self._rows = [
+                {
+                    'id': row['id'],
+                    'source': row['source'],
+                    'title': row['title'],
+                    'artist': row['artist'],
+                    'album': row['album'],
+                    'lyric_source': row.get('lyric_source', ''),
+                }
+            ] if row else []
+        elif s.startswith('SELECT id, source, title, artist, album, lyric_source FROM music_tracks WHERE rel_path_hash='):
             h = params[0]
             self._rows = [
                 {
@@ -137,7 +149,7 @@ class _FakeCursor:
             tid = params[-1]
             row = self.db.tracks[tid]
             keys = [
-                'rel_path', 'lyric_rel_path', 'lyric_source', 'title', 'artist', 'album', 'source', 'ext',
+                'rel_path', 'rel_path_hash', 'lyric_rel_path', 'lyric_source', 'title', 'artist', 'album', 'source', 'ext',
                 'size_bytes', 'duration_sec', 'bitrate_kbps', 'sample_rate_hz', 'file_mtime_ns', 'lyric_text',
                 'lyric_lines_json', 'title_pinyin', 'title_initials', 'artist_pinyin', 'lyric_pinyin',
             ]

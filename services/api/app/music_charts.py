@@ -773,6 +773,58 @@ def resolve_best_quality_candidates(item: dict[str, Any]) -> list[dict[str, Any]
     return _search_candidates_for_item(item, preference='best')
 
 
+def delete_preview_cache(
+    chart_id: str | None = None,
+    item_id: str | None = None,
+    song_name: str = '',
+    singers: str = '',
+) -> int:
+    """点击下载某首歌曲时，立即删除 tmp/preview 中对应的低音质试听音频与临时歌词缓存。"""
+    pdir = preview_tmp_dir()
+    if not pdir.is_dir():
+        return 0
+    prefixes: set[str] = set()
+    if chart_id and item_id:
+        prefixes.add(f'{chart_id}_{item_id}.')
+
+    target_name = normalize_text(song_name)
+    target_singer = normalize_text(singers)
+    if target_name:
+        cache_data: dict[str, Any] | None = None
+        cache_file = charts_cache_path()
+        if cache_file.is_file():
+            try:
+                cache_data = json.loads(cache_file.read_text(encoding='utf-8'))
+            except Exception:
+                cache_data = None
+        elif _MEMORY_CACHE is not None:
+            cache_data = _MEMORY_CACHE
+        for ch in (cache_data or {}).get('charts', []):
+            cid = ch.get('id')
+            for it in ch.get('items', []):
+                if normalize_text(it.get('song_name')) != target_name:
+                    continue
+                it_singer = normalize_text(it.get('singers'))
+                if target_singer and it_singer and target_singer != it_singer and target_singer not in it_singer and it_singer not in target_singer:
+                    continue
+                if cid and it.get('item_id'):
+                    prefixes.add(f"{cid}_{it['item_id']}.")
+
+    if not prefixes:
+        return 0
+    deleted = 0
+    for path in list(pdir.iterdir()):
+        if not path.is_file():
+            continue
+        if any(path.name.startswith(pref) for pref in prefixes):
+            try:
+                path.unlink(missing_ok=True)
+                deleted += 1
+            except OSError:
+                pass
+    return deleted
+
+
 def cleanup_music_tmp_files(max_age_hours: float = 0.0) -> dict[str, Any]:
     """清理 source/music/tmp/preview 中的试听临时音频与歌词，以及超过 1 小时的孤儿 .part 文件。"""
     now = time.time()

@@ -29,6 +29,7 @@ from .music_charts import (
     CHART_DEF_MAP,
     DEFAULT_CHART_LIMIT,
     cleanup_music_tmp_files,
+    delete_preview_cache,
     ensure_preview_audio,
     fetch_chart_track_lyric,
     get_chart_item,
@@ -40,6 +41,7 @@ from .music_charts import (
 from .music_fuzzy import (
     build_track_index_fields,
     fuzzy_search_tracks,
+    normalize_text,
     online_fetch_lyric,
     online_lyric_lookup,
 )
@@ -511,16 +513,25 @@ def upsert_track_from_file(
     override_album: str | None = None,
     override_lyric_source: str | None = None,
     preserve_user_meta: bool = False,
+    replace_track_id: str | None = None,
 ) -> dict[str, Any]:
-    """读取单个本地音频及其同名 .lrc 歌词，写入或更新 music_tracks 总表元数据与模糊索引，保留用户多歌单与扩展信息。"""
+    """读取单个本地音频及其同名 .lrc 歌词，写入或更新 music_tracks 总表元数据与模糊索引，支持原地升级音质保留歌单与扩展信息。"""
     meta = extract_audio_metadata(file_path, rel_path)
     rel_hash = _hash_rel_path(rel_path)
 
-    cur.execute(
-        'SELECT id, source, title, artist, album, lyric_source FROM music_tracks WHERE rel_path_hash=%s',
-        (rel_hash,),
-    )
-    existing = cur.fetchone()
+    existing = None
+    if replace_track_id:
+        cur.execute(
+            'SELECT id, source, title, artist, album, lyric_source FROM music_tracks WHERE id=%s',
+            (replace_track_id,),
+        )
+        existing = cur.fetchone()
+    if existing is None:
+        cur.execute(
+            'SELECT id, source, title, artist, album, lyric_source FROM music_tracks WHERE rel_path_hash=%s',
+            (rel_hash,),
+        )
+        existing = cur.fetchone()
     if existing and preserve_user_meta:
         title = (override_title or existing.get('title') or meta['title'] or Path(rel_path).stem)[:250]
         artist = (override_artist if override_artist is not None else (existing.get('artist') or meta['artist']))[:250]
@@ -541,12 +552,12 @@ def upsert_track_from_file(
         track_id = existing['id']
         keep_source = existing['source'] if source == 'local' and existing.get('source') else source
         cur.execute(
-            '''UPDATE music_tracks SET rel_path=%s, lyric_rel_path=%s, lyric_source=%s, title=%s, artist=%s, album=%s,
+            '''UPDATE music_tracks SET rel_path=%s, rel_path_hash=%s, lyric_rel_path=%s, lyric_source=%s, title=%s, artist=%s, album=%s,
                source=%s, ext=%s, size_bytes=%s, duration_sec=%s, bitrate_kbps=%s, sample_rate_hz=%s, file_mtime_ns=%s,
                lyric_text=%s, lyric_lines_json=%s, title_pinyin=%s, title_initials=%s,
                artist_pinyin=%s, lyric_pinyin=%s WHERE id=%s''',
             (
-                rel_path, meta['lyric_rel_path'], lyric_source, title, artist, album, keep_source,
+                rel_path, rel_hash, meta['lyric_rel_path'], lyric_source, title, artist, album, keep_source,
                 meta['ext'], meta['size_bytes'], meta['duration_sec'], meta['bitrate_kbps'], meta['sample_rate_hz'],
                 meta['file_mtime_ns'], idx_fields['lyric_text'], idx_fields['lyric_lines_json'],
                 idx_fields['title_pinyin'], idx_fields['title_initials'],
@@ -1044,96 +1055,115 @@ async def get_chart_track_lyric(chart_id: str, item_id: str):
 
 
 def _run_chart_download_task(download_id: str, item: dict[str, Any], playlist_ids: list[int]) -> None:
-    """后台自动按最高品质顺序降级（无损 FLAC -> 320k MP3 -> 标准音质）下载排行榜曲目至 /resources/mp3 并入库。"""
+    """后台按最高品质顺序降级下载排行榜曲目：立即清试听缓存，保证 /resources/mp3 磁盘仅保留唯一音源文件。"""
     song_name = str(item.get('song_name') or '未知曲目').strip()
     singers = str(item.get('singers') or '').strip()
     album = str(item.get('album') or '').strip()
+    chart_id = item.get('chart_id')
+    item_id = item.get('item_id')
     part_dir = tmp_dir()
     part_dir.mkdir(parents=True, exist_ok=True)
     part_path = part_dir / f'{download_id}.part'
+    song_lock = _get_download_song_lock(song_name, singers)
     try:
-        DOWNLOADS.update(download_id, status='downloading', name=f'{song_name}（匹配最高音质中）', downloaded=0, total=0, speed=0)
-        candidates = resolve_best_quality_candidates(item)
-        if not candidates:
-            raise RuntimeError('未在免登录音源中找到可下载的完整纯音频')
-
-        chosen: dict[str, Any] | None = None
-        done = 0
-        last_err: Exception | None = None
-        for cand in candidates[:6]:
-            ext = cand['ext']
-            source_short = cand.get('source_short') or item.get('platform') or 'online'
-            fname = _choose_download_filename(song_name, singers, ext, source_short)
-            DOWNLOADS.update(
-                download_id,
-                status='downloading',
-                name=fname,
-                total=int(cand.get('size_bytes') or 0),
-                downloaded=0,
-                speed=0,
-            )
-            try:
-                done = _stream_download_to_part(
-                    cand,
-                    part_path,
-                    on_progress=lambda d, t, sp: DOWNLOADS.update(download_id, downloaded=d, total=t, speed=sp),
+        delete_preview_cache(chart_id=chart_id, item_id=item_id, song_name=song_name, singers=singers)
+        with song_lock:
+            existing_disk = _find_existing_song_on_disk(song_name, singers)
+            if existing_disk and existing_disk['ext'] in LOSSLESS_EXTS:
+                _reuse_existing_unique_track(
+                    download_id, existing_disk, song_name, singers, album, playlist_ids, raw_lrc='', lyric_src='',
                 )
-                chosen = cand
-                break
-            except Exception as exc:
-                part_path.unlink(missing_ok=True)
-                last_err = exc
-                continue
+                return
 
-        if not chosen or done <= 0:
-            raise RuntimeError(f'全部音质候选下载失败: {last_err}')
+            DOWNLOADS.update(download_id, status='downloading', name=f'{song_name}（匹配最高音质中）', downloaded=0, total=0, speed=0)
+            candidates = resolve_best_quality_candidates(item)
+            if not candidates:
+                if existing_disk:
+                    _reuse_existing_unique_track(
+                        download_id, existing_disk, song_name, singers, album, playlist_ids, raw_lrc='', lyric_src='',
+                    )
+                    return
+                raise RuntimeError('未在免登录音源中找到可下载的完整纯音频')
 
-        ext = chosen['ext']
-        source_short = chosen.get('source_short') or item.get('platform') or 'online'
-        fname = _choose_download_filename(song_name, singers, ext, source_short)
-        target_path = mp3_dir() / fname
-        _move_part_to_target(part_path, target_path)
+            if existing_disk and not _is_higher_quality(
+                candidates[0]['ext'], int(candidates[0].get('size_bytes') or 0),
+                existing_disk['ext'], existing_disk['size_bytes'],
+            ):
+                _reuse_existing_unique_track(
+                    download_id,
+                    existing_disk,
+                    song_name,
+                    singers,
+                    album,
+                    playlist_ids,
+                    raw_lrc=str(candidates[0].get('lyric') or '').strip(),
+                    lyric_src=candidates[0].get('source_short') or '',
+                )
+                return
 
-        raw_lrc = str(chosen.get('lyric') or '').strip()
-        lyric_src = source_short if raw_lrc else ''
-        if not raw_lrc:
-            try:
-                fetched_lrc, fetched_provider = asyncio.run(online_fetch_lyric(song_name, singers))
-                raw_lrc = fetched_lrc
-                if raw_lrc:
-                    lyric_src = fetched_provider or 'online'
-            except Exception:
-                raw_lrc = ''
-        if raw_lrc:
-            _atomic_write_bytes(target_path.with_suffix('.lrc'), raw_lrc.encode('utf-8'), tmp_dir())
+            chosen: dict[str, Any] | None = None
+            done = 0
+            last_err: Exception | None = None
+            for cand in candidates[:6]:
+                ext = cand['ext']
+                fname = _canonical_download_filename(song_name, singers, ext)
+                DOWNLOADS.update(
+                    download_id,
+                    status='downloading',
+                    name=fname,
+                    total=int(cand.get('size_bytes') or 0),
+                    downloaded=0,
+                    speed=0,
+                )
+                try:
+                    done = _stream_download_to_part(
+                        cand,
+                        part_path,
+                        on_progress=lambda d, t, sp: DOWNLOADS.update(download_id, downloaded=d, total=t, speed=sp),
+                    )
+                    chosen = cand
+                    break
+                except Exception as exc:
+                    part_path.unlink(missing_ok=True)
+                    last_err = exc
+                    continue
 
-        with connect() as conn, conn.cursor() as cur:
-            row = upsert_track_from_file(
-                cur,
-                target_path,
-                fname,
-                source=source_short,
-                override_title=song_name,
-                override_artist=singers,
-                override_album=album,
-                override_lyric_source=lyric_src or None,
+            if not chosen or done <= 0:
+                if existing_disk:
+                    _reuse_existing_unique_track(
+                        download_id, existing_disk, song_name, singers, album, playlist_ids, raw_lrc='', lyric_src='',
+                    )
+                    return
+                raise RuntimeError(f'全部音质候选下载失败: {last_err}')
+
+            ext = chosen['ext']
+            source_short = chosen.get('source_short') or item.get('platform') or 'online'
+            raw_lrc = str(chosen.get('lyric') or '').strip()
+            lyric_src = source_short if raw_lrc else ''
+            if not raw_lrc:
+                try:
+                    fetched_lrc, fetched_provider = asyncio.run(online_fetch_lyric(song_name, singers))
+                    raw_lrc = fetched_lrc
+                    if raw_lrc:
+                        lyric_src = fetched_provider or 'online'
+                except Exception:
+                    raw_lrc = ''
+
+            _commit_unique_downloaded_file(
+                download_id=download_id,
+                part_path=part_path,
+                done_bytes=done,
+                ext=ext,
+                song_name=song_name,
+                singers=singers,
+                album=album,
+                source_short=source_short,
+                playlist_ids=playlist_ids,
+                raw_lrc=raw_lrc,
+                lyric_src=lyric_src,
+                existing_disk=existing_disk,
             )
-            track_id = row['id']
-            if playlist_ids:
-                _append_track_to_playlists(cur, track_id, playlist_ids)
-            conn.commit()
-
-        DOWNLOADS.update(
-            download_id,
-            status='done',
-            name=fname,
-            ext=ext,
-            downloaded=done,
-            total=done,
-            speed=0,
-            track_id=track_id,
-            download_url=f'/api/v1/music/library/{track_id}/audio?download=1',
-        )
+            delete_preview_cache(chart_id=chart_id, item_id=item_id, song_name=song_name, singers=singers)
     except Exception as exc:
         part_path.unlink(missing_ok=True)
         DOWNLOADS.update(download_id, status='error', message=str(exc)[:240])
@@ -1141,14 +1171,22 @@ def _run_chart_download_task(download_id: str, item: dict[str, Any], playlist_id
 
 @router.post('/api/v1/music/charts/download', status_code=202)
 def download_chart_track(body: ChartDownloadRequest):
-    """下载排行榜曲目：无需选择品质，后台自动按最高音质顺序降级并持久化存入 /resources/mp3 与歌曲总表。"""
+    """下载排行榜曲目：立即清理对应试听缓存，后台按最高音质降级下载并保证 /resources/mp3 磁盘音源文件唯一。"""
     if body.chart_id not in CHART_DEF_MAP:
         raise HTTPException(404, '排行榜不存在')
     item = get_chart_item(body.chart_id, body.item_id)
     if not item:
         raise HTTPException(404, '排行榜中未找到该曲目')
-    download_id = uuid.uuid4().hex[:16]
     song_name = str(item.get('song_name') or '未知曲目')
+    singers = str(item.get('singers') or '')
+    # 点击下载瞬间即刻删除该歌曲已缓存的低音质试听文件
+    removed_preview = delete_preview_cache(
+        chart_id=body.chart_id,
+        item_id=body.item_id,
+        song_name=song_name,
+        singers=singers,
+    )
+    download_id = uuid.uuid4().hex[:16]
     target_playlists = _parse_playlist_ids_param(body.playlist_id, body.playlist_ids)
     DOWNLOADS.update(download_id, status='starting', name=song_name, downloaded=0, total=0, speed=0)
     threading.Thread(
@@ -1156,7 +1194,7 @@ def download_chart_track(body: ChartDownloadRequest):
         args=(download_id, dict(item), target_playlists),
         daemon=True,
     ).start()
-    return {'download_id': download_id, 'status': 'starting'}
+    return {'download_id': download_id, 'status': 'starting', 'removed_preview_files': removed_preview}
 
 
 @router.get('/api/v1/music/tmp/cleanup')
@@ -1301,24 +1339,241 @@ def get_online_lyric(token: str):
     return {'lyric': str(getattr(entry['song_info'], 'lyric', '') or '')}
 
 
-def _choose_download_filename(song_name: str, singers: str, ext: str, source_short: str) -> str:
-    """为在线下载歌曲构造清晰原始文件名，重名时追加音源后缀避免覆盖已有本地曲目。"""
-    base = f'{_safe_download_stem(song_name)} - {_safe_download_stem(singers)}' if singers else _safe_download_stem(song_name)
-    candidate = f'{base}.{ext}'
+_DOWNLOAD_LOCKS_GUARD = threading.Lock()
+_DOWNLOAD_SONG_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_download_song_lock(song_name: str, singers: str) -> threading.Lock:
+    """获取按规范化歌曲键隔离的下载互斥锁，防止同一首歌并发点击下载写入多份副本。"""
+    key = f'{normalize_text(song_name)}::{normalize_text(singers)}'
+    with _DOWNLOAD_LOCKS_GUARD:
+        lock = _DOWNLOAD_SONG_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _DOWNLOAD_SONG_LOCKS[key] = lock
+        return lock
+
+
+def _canonical_download_stem(song_name: str, singers: str) -> str:
+    """构造唯一标准歌曲基础干名（不含扩展名与音源后缀），确保同一首歌在磁盘仅对应唯一文件名。"""
+    clean_singer = singers.strip()
+    if clean_singer and clean_singer != '未知艺人':
+        return f'{_safe_download_stem(song_name)} - {_safe_download_stem(clean_singer)}'
+    return _safe_download_stem(song_name)
+
+
+def _canonical_download_filename(song_name: str, singers: str, ext: str) -> str:
+    """构造唯一标准下载文件名（格式：歌名 - 歌手.扩展名），不附加 (2) 或音源后缀重复副本。"""
+    return f'{_canonical_download_stem(song_name, singers)}.{ext.lower().lstrip(".")}'
+
+
+def _is_higher_quality(new_ext: str, new_size: int, old_ext: str, old_size: int) -> bool:
+    """判断新下载音质是否高于磁盘已有文件（无损 > 有损；同级有损时显著更大体积视为高码率升级）。"""
+    new_lossless = new_ext.lower().lstrip('.') in LOSSLESS_EXTS
+    old_lossless = old_ext.lower().lstrip('.') in LOSSLESS_EXTS
+    if new_lossless != old_lossless:
+        return new_lossless
+    if new_size > 0 and old_size > 0:
+        return new_size > int(old_size * 1.15) and (new_size - old_size) >= 500_000
+    return False
+
+
+def _find_existing_song_on_disk(song_name: str, singers: str) -> dict[str, Any] | None:
+    """检索磁盘 /resources/mp3 与歌曲总表中是否已存在同一首歌的唯一音频文件。"""
     root = mp3_dir()
-    if not (root / candidate).exists():
-        return candidate
-    with_src = f'{base} ({_safe_download_stem(source_short)}).{ext}'
-    if not (root / with_src).exists():
-        return with_src
-    idx = 2
-    while (root / f'{base} ({idx}).{ext}').exists():
-        idx += 1
-    return f'{base} ({idx}).{ext}'
+    base = _canonical_download_stem(song_name, singers)
+    target_name = normalize_text(song_name)
+    target_singer = normalize_text('' if singers.strip() == '未知艺人' else singers)
+
+    # 1. 优先从数据库歌曲总表按同干名或规范化 (歌名, 歌手) 匹配
+    try:
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute('SELECT * FROM music_tracks ORDER BY updated_at DESC, id ASC')
+            for row in cur.fetchall():
+                rel = row.get('rel_path') or ''
+                path = root / rel
+                if not path.is_file():
+                    continue
+                same_stem = (Path(rel).stem == base)
+                row_name = normalize_text(row.get('title'))
+                row_singer = normalize_text('' if str(row.get('artist') or '').strip() == '未知艺人' else row.get('artist'))
+                same_meta = (
+                    bool(target_name)
+                    and row_name == target_name
+                    and (not target_singer or not row_singer or row_singer == target_singer)
+                )
+                if same_stem or same_meta:
+                    st = path.stat()
+                    return {
+                        'track_id': row['id'],
+                        'rel_path': rel,
+                        'path': path,
+                        'ext': path.suffix.lstrip('.').lower(),
+                        'size_bytes': st.st_size,
+                        'row': row,
+                    }
+    except Exception:
+        logging.debug('查库检测已有唯一音源时异常，回退磁盘扫描', exc_info=True)
+
+    # 2. 回退直接扫描磁盘同干名音频（兼容未入库的历史文件）
+    if root.is_dir():
+        for ext in sorted(AUDIO_EXTS):
+            cand = root / f'{base}.{ext}'
+            if cand.is_file():
+                st = cand.stat()
+                return {
+                    'track_id': None,
+                    'rel_path': cand.name,
+                    'path': cand,
+                    'ext': ext,
+                    'size_bytes': st.st_size,
+                    'row': None,
+                }
+    return None
+
+
+def _reuse_existing_unique_track(
+    download_id: str,
+    existing: dict[str, Any],
+    song_name: str,
+    singers: str,
+    album: str,
+    playlist_ids: list[int],
+    raw_lrc: str = '',
+    lyric_src: str = '',
+) -> None:
+    """复用磁盘中已存在的唯一同质/更高品质歌曲，不生成重复文件，仅补齐歌单关联与缺失歌词。"""
+    target_path: Path = existing['path']
+    rel_path: str = existing['rel_path']
+    if raw_lrc and not target_path.with_suffix('.lrc').is_file():
+        _atomic_write_bytes(target_path.with_suffix('.lrc'), raw_lrc.encode('utf-8'), tmp_dir())
+    with connect() as conn, conn.cursor() as cur:
+        track_id = existing.get('track_id')
+        if not track_id:
+            row = upsert_track_from_file(
+                cur,
+                target_path,
+                rel_path,
+                source='local',
+                override_title=song_name,
+                override_artist=singers,
+                override_album=album,
+                override_lyric_source=lyric_src or None,
+                preserve_user_meta=True,
+            )
+            track_id = row['id']
+        elif raw_lrc:
+            upsert_track_from_file(
+                cur,
+                target_path,
+                rel_path,
+                source=existing['row'].get('source') or 'local',
+                override_lyric_source=lyric_src or None,
+                preserve_user_meta=True,
+                replace_track_id=track_id,
+            )
+        if playlist_ids:
+            _append_track_to_playlists(cur, track_id, playlist_ids)
+        conn.commit()
+    DOWNLOADS.update(
+        download_id,
+        status='done',
+        duplicate=True,
+        name=rel_path,
+        ext=existing['ext'],
+        downloaded=existing['size_bytes'],
+        total=existing['size_bytes'],
+        speed=0,
+        track_id=track_id,
+        download_url=f'/api/v1/music/library/{track_id}/audio?download=1',
+    )
+
+
+def _commit_unique_downloaded_file(
+    download_id: str,
+    part_path: Path,
+    done_bytes: int,
+    ext: str,
+    song_name: str,
+    singers: str,
+    album: str,
+    source_short: str,
+    playlist_ids: list[int],
+    raw_lrc: str,
+    lyric_src: str,
+    existing_disk: dict[str, Any] | None,
+) -> None:
+    """将已下完的临时音频唯一落盘至 /resources/mp3：若已有低品质旧文件则原地替换并删除旧文件，绝不留多份副本。"""
+    root = mp3_dir()
+    base = _canonical_download_stem(song_name, singers)
+    fname = _canonical_download_filename(song_name, singers, ext)
+    target_path = root / fname
+
+    # 若下载完成后发现已有同质或更高品质文件，放弃临时文件并复用已有唯一文件
+    if existing_disk and not _is_higher_quality(ext, done_bytes, existing_disk['ext'], existing_disk['size_bytes']):
+        part_path.unlink(missing_ok=True)
+        _reuse_existing_unique_track(
+            download_id, existing_disk, song_name, singers, album, playlist_ids, raw_lrc=raw_lrc, lyric_src=lyric_src,
+        )
+        return
+
+    _move_part_to_target(part_path, target_path)
+
+    # 清理旧文件及其他同基础干名不同后缀的冗余音频，确保磁盘该歌曲严格唯一
+    old_track_id = existing_disk.get('track_id') if existing_disk else None
+    if existing_disk and existing_disk['path'] != target_path:
+        old_audio: Path = existing_disk['path']
+        old_lrc = old_audio.with_suffix('.lrc')
+        old_audio.unlink(missing_ok=True)
+        if old_lrc.is_file() and old_lrc != target_path.with_suffix('.lrc'):
+            if not target_path.with_suffix('.lrc').is_file():
+                _move_part_to_target(old_lrc, target_path.with_suffix('.lrc'))
+            else:
+                old_lrc.unlink(missing_ok=True)
+    if root.is_dir():
+        for other_ext in AUDIO_EXTS:
+            dup = root / f'{base}.{other_ext}'
+            if dup != target_path and dup.is_file():
+                dup.unlink(missing_ok=True)
+
+    if raw_lrc:
+        _atomic_write_bytes(target_path.with_suffix('.lrc'), raw_lrc.encode('utf-8'), tmp_dir())
+
+    with connect() as conn, conn.cursor() as cur:
+        row = upsert_track_from_file(
+            cur,
+            target_path,
+            fname,
+            source=source_short,
+            override_title=song_name,
+            override_artist=singers,
+            override_album=album,
+            override_lyric_source=lyric_src or None,
+            preserve_user_meta=bool(old_track_id),
+            replace_track_id=old_track_id,
+        )
+        track_id = row['id']
+        if playlist_ids:
+            _append_track_to_playlists(cur, track_id, playlist_ids)
+        conn.commit()
+
+    DOWNLOADS.update(
+        download_id,
+        status='done',
+        duplicate=False,
+        upgraded=bool(existing_disk),
+        name=fname,
+        ext=ext,
+        downloaded=done_bytes,
+        total=done_bytes,
+        speed=0,
+        track_id=track_id,
+        download_url=f'/api/v1/music/library/{track_id}/audio?download=1',
+    )
 
 
 def _run_download_task(download_id: str, token: str, playlist_ids: list[int]) -> None:
-    """后台分块下载纯音频至 source/music/tmp/*.part，校验完成后原子移入 /resources/mp3 并入库歌曲总表与所属歌单。"""
+    """后台分块下载纯音频至 source/music/tmp/*.part，校验后唯一落盘 /resources/mp3 并入库歌曲总表。"""
     entry = REGISTRY.get(token)
     if not entry:
         DOWNLOADS.update(download_id, status='error', message='曲目已过期，请重新搜索')
@@ -1338,84 +1593,87 @@ def _run_download_task(download_id: str, token: str, playlist_ids: list[int]) ->
     album = str(getattr(song, 'album', '') or '').strip()
     source_id = entry.get('source_id', 'online')
     source_short = SOURCE_MAP.get(source_id, {}).get('short', source_id)
-    fname = _choose_download_filename(song_name, singers, ext, source_short)
-    target_path = mp3_dir() / fname
+    fname = _canonical_download_filename(song_name, singers, ext)
     part_dir = tmp_dir()
     part_dir.mkdir(parents=True, exist_ok=True)
     part_path = part_dir / f'{download_id}.part'
 
     proxy = httpx_proxy_for_region(entry.get('region', 'cn'))
     headers = {str(k): str(v) for k, v in (entry.get('headers') or {}).items() if v is not None}
+    song_lock = _get_download_song_lock(song_name, singers)
     try:
-        with httpx.Client(proxy=proxy, trust_env=False, verify=False, follow_redirects=True, timeout=httpx.Timeout(10.0, read=60.0)) as client:
-            with client.stream('GET', url, headers=headers, cookies=entry.get('cookies') or {}) as resp:
-                resp.raise_for_status()
-                ct = (resp.headers.get('content-type') or '').lower()
-                if ct.startswith('video/'):
-                    raise ValueError('上游返回视频内容，已拦截')
-                total = int(float(resp.headers.get('content-length') or 0))
-                if total <= 0:
-                    total = int(getattr(song, 'file_size_bytes', 0) or 0)
-                DOWNLOADS.update(download_id, status='downloading', name=fname, total=total, downloaded=0, speed=0)
-                done = 0
-                last_t = time.monotonic()
-                last_b = 0
-                with part_path.open('wb') as fp:
-                    for chunk in resp.iter_bytes(chunk_size=262144):
-                        if not chunk:
-                            continue
-                        fp.write(chunk)
-                        done += len(chunk)
-                        now = time.monotonic()
-                        if now - last_t >= 0.25:
-                            speed = (done - last_b) / max(now - last_t, 0.001)
-                            DOWNLOADS.update(download_id, downloaded=done, total=total, speed=speed)
-                            last_t, last_b = now, done
-        if done <= 0:
-            raise ValueError('下载文件为空')
-        _move_part_to_target(part_path, target_path)
+        delete_preview_cache(song_name=song_name, singers=singers)
+        with song_lock:
+            existing_disk = _find_existing_song_on_disk(song_name, singers)
+            est_size = int(getattr(song, 'file_size_bytes', 0) or 0)
+            if existing_disk and not _is_higher_quality(ext, est_size, existing_disk['ext'], existing_disk['size_bytes']):
+                raw_lrc = str(getattr(song, 'lyric', '') or '').strip()
+                _reuse_existing_unique_track(
+                    download_id,
+                    existing_disk,
+                    song_name,
+                    singers,
+                    album,
+                    playlist_ids,
+                    raw_lrc=raw_lrc,
+                    lyric_src=source_short if raw_lrc else '',
+                )
+                return
 
-        # 自动同存同名 .lrc 歌词到 /resources/mp3
-        raw_lrc = str(getattr(song, 'lyric', '') or '').strip()
-        lyric_src = source_short if raw_lrc else ''
-        if not raw_lrc:
-            try:
-                fetched_lrc, fetched_provider = asyncio.run(online_fetch_lyric(song_name, singers))
-                raw_lrc = fetched_lrc
-                if raw_lrc:
-                    lyric_src = fetched_provider or 'online'
-            except Exception:
-                raw_lrc = ''
-        if raw_lrc:
-            lrc_target = target_path.with_suffix('.lrc')
-            _atomic_write_bytes(lrc_target, raw_lrc.encode('utf-8'), tmp_dir())
+            with httpx.Client(proxy=proxy, trust_env=False, verify=False, follow_redirects=True, timeout=httpx.Timeout(10.0, read=60.0)) as client:
+                with client.stream('GET', url, headers=headers, cookies=entry.get('cookies') or {}) as resp:
+                    resp.raise_for_status()
+                    ct = (resp.headers.get('content-type') or '').lower()
+                    if ct.startswith('video/'):
+                        raise ValueError('上游返回视频内容，已拦截')
+                    total = int(float(resp.headers.get('content-length') or 0))
+                    if total <= 0:
+                        total = est_size
+                    DOWNLOADS.update(download_id, status='downloading', name=fname, total=total, downloaded=0, speed=0)
+                    done = 0
+                    last_t = time.monotonic()
+                    last_b = 0
+                    with part_path.open('wb') as fp:
+                        for chunk in resp.iter_bytes(chunk_size=262144):
+                            if not chunk:
+                                continue
+                            fp.write(chunk)
+                            done += len(chunk)
+                            now = time.monotonic()
+                            if now - last_t >= 0.25:
+                                speed = (done - last_b) / max(now - last_t, 0.001)
+                                DOWNLOADS.update(download_id, downloaded=done, total=total, speed=speed)
+                                last_t, last_b = now, done
+            if done <= 0:
+                raise ValueError('下载文件为空')
 
-        # 入库 MySQL 歌曲总表 + 关联多个歌单
-        with connect() as conn, conn.cursor() as cur:
-            row = upsert_track_from_file(
-                cur,
-                target_path,
-                fname,
-                source=source_short,
-                override_title=song_name,
-                override_artist=singers,
-                override_album=album,
-                override_lyric_source=lyric_src or None,
+            # 自动同存同名 .lrc 歌词到 /resources/mp3
+            raw_lrc = str(getattr(song, 'lyric', '') or '').strip()
+            lyric_src = source_short if raw_lrc else ''
+            if not raw_lrc:
+                try:
+                    fetched_lrc, fetched_provider = asyncio.run(online_fetch_lyric(song_name, singers))
+                    raw_lrc = fetched_lrc
+                    if raw_lrc:
+                        lyric_src = fetched_provider or 'online'
+                except Exception:
+                    raw_lrc = ''
+
+            _commit_unique_downloaded_file(
+                download_id=download_id,
+                part_path=part_path,
+                done_bytes=done,
+                ext=ext,
+                song_name=song_name,
+                singers=singers,
+                album=album,
+                source_short=source_short,
+                playlist_ids=playlist_ids,
+                raw_lrc=raw_lrc,
+                lyric_src=lyric_src,
+                existing_disk=existing_disk,
             )
-            track_id = row['id']
-            if playlist_ids:
-                _append_track_to_playlists(cur, track_id, playlist_ids)
-            conn.commit()
-        DOWNLOADS.update(
-            download_id,
-            status='done',
-            name=fname,
-            downloaded=done,
-            total=total or done,
-            speed=0,
-            track_id=track_id,
-            download_url=f'/api/v1/music/library/{track_id}/audio?download=1',
-        )
+            delete_preview_cache(song_name=song_name, singers=singers)
     except Exception as exc:
         part_path.unlink(missing_ok=True)
         DOWNLOADS.update(download_id, status='error', message=str(exc)[:240])
@@ -1423,12 +1681,15 @@ def _run_download_task(download_id: str, token: str, playlist_ids: list[int]) ->
 
 @router.post('/api/v1/music/downloads', status_code=202)
 def start_online_download(body: DownloadRequest):
-    """提交在线曲目分块下载任务，完成后持久化存入 /resources/mp3 并入库歌曲总表，支持直接归属多个歌单。"""
+    """提交在线曲目分块下载任务：立即清理对应试听缓存，持久化至 /resources/mp3 且保持磁盘音源文件唯一。"""
     entry = REGISTRY.get(body.token)
     if not entry:
         raise HTTPException(404, '曲目已过期，请重新搜索')
+    song = entry['song_info']
+    song_name = str(getattr(song, 'song_name', '') or '未知曲目')
+    singers = str(getattr(song, 'singers', '') or '')
+    removed_preview = delete_preview_cache(song_name=song_name, singers=singers)
     download_id = uuid.uuid4().hex[:16]
-    song_name = str(getattr(entry['song_info'], 'song_name', '') or '未知曲目')
     target_playlists = _parse_playlist_ids_param(body.playlist_id, body.playlist_ids)
     DOWNLOADS.update(download_id, status='starting', name=song_name, downloaded=0, total=0, speed=0)
     threading.Thread(
@@ -1436,7 +1697,7 @@ def start_online_download(body: DownloadRequest):
         args=(download_id, body.token, target_playlists),
         daemon=True,
     ).start()
-    return {'download_id': download_id, 'status': 'starting'}
+    return {'download_id': download_id, 'status': 'starting', 'removed_preview_files': removed_preview}
 
 
 @router.get('/api/v1/music/downloads/{download_id}/progress')

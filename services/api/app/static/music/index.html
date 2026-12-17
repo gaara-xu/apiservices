@@ -82,6 +82,7 @@
         <button type="button" class="primary-btn small" id="uploadTriggerBtn">上传歌曲 / 歌词</button>
         <button type="button" class="pill-btn" id="uploadFolderTriggerBtn">上传文件夹</button>
         <button type="button" class="pill-btn" id="scanLibraryBtn">扫描 /mp3 目录</button>
+        <button type="button" class="pill-btn" id="favOnlyBtn" title="仅显示已收藏曲目">仅看收藏</button>
         <button type="button" class="pill-btn" id="playAllLibraryBtn">播放全部</button>
         <span class="status-text" id="libraryStatus">支持歌名、歌词片段、错别字与拼音/首字母模糊搜索</span>
         <input type="file" id="uploadFilesInput" multiple accept=".mp3,.flac,.wav,.m4a,.aac,.ogg,.opus,.wma,.lrc" hidden>
@@ -102,9 +103,11 @@
       <!-- 歌单视图专属工具条 -->
       <section class="toolbar" id="playlistToolbar" hidden>
         <button type="button" class="primary-btn small" id="playAllPlaylistBtn">播放歌单</button>
+        <button type="button" class="pill-btn" id="uploadToPlaylistBtn" title="上传歌曲至 /mp3 并关联当前歌单">上传到此歌单</button>
         <button type="button" class="pill-btn" id="renamePlaylistBtn">编辑歌单</button>
         <button type="button" class="pill-btn danger-ghost" id="deletePlaylistBtn">删除歌单</button>
         <span class="status-text" id="playlistStatus"></span>
+        <input type="file" id="uploadPlaylistFilesInput" multiple accept=".mp3,.flac,.wav,.m4a,.aac,.ogg,.opus,.wma,.lrc" hidden>
       </section>
 
       <!-- 在线按歌词反查候选区 -->
@@ -149,7 +152,8 @@
             <div class="stage-artist" id="stageArtist">选择一首歌曲开始播放</div>
             <div class="stage-meta" id="stageMeta"></div>
             <div class="stage-buttons">
-              <button type="button" class="pill-btn" id="stageAddPlaylistBtn" hidden>+ 加入歌单</button>
+              <button type="button" class="pill-btn" id="stageAddPlaylistBtn" hidden>所属歌单</button>
+              <button type="button" class="pill-btn" id="stageEditInfoBtn" hidden>歌曲信息</button>
               <button type="button" class="pill-btn" id="stageDownloadBtn" hidden>下载到 110</button>
               <button type="button" class="pill-btn" id="stageFetchLyricBtn" hidden>在线补歌词</button>
               <button type="button" class="pill-btn" id="stageEditLyricBtn" hidden>编辑/上传歌词</button>
@@ -267,17 +271,59 @@
     </form>
   </dialog>
 
-  <!-- 自定义深色弹窗：添加到歌单 -->
+  <!-- 自定义深色弹窗：多选设置歌曲所属歌单（多歌单指向同一首歌） -->
   <dialog class="app-dialog" id="addToPlaylistDialog">
     <div class="dialog-head">
-      <h2 id="addToPlaylistTitle">加入歌单</h2>
+      <div>
+        <h2 id="addToPlaylistTitle">设置所属歌单</h2>
+        <p class="dialog-sub">支持多选勾选，多个歌单共用 /mp3 中的同一份音频与歌词文件</p>
+      </div>
       <button type="button" class="icon-btn" id="closeAddPlDialogBtn" aria-label="关闭">✕</button>
     </div>
     <div class="picker-list" id="addToPlaylistList"></div>
     <div class="dialog-foot">
       <button type="button" class="pill-btn" id="quickCreatePlBtn">+ 新建歌单</button>
-      <button type="button" class="pill-btn" id="cancelAddPlBtn">关闭</button>
+      <button type="button" class="pill-btn" id="cancelAddPlBtn">取消</button>
+      <button type="button" class="primary-btn" id="saveTrackPlaylistsBtn">保存归属</button>
     </div>
+  </dialog>
+
+  <!-- 自定义深色弹窗：编辑歌曲总表信息 -->
+  <dialog class="app-dialog wide" id="trackInfoDialog">
+    <div class="dialog-head">
+      <div>
+        <h2 id="trackInfoTitle">歌曲信息</h2>
+        <p class="dialog-sub" id="trackInfoMeta"></p>
+      </div>
+      <button type="button" class="icon-btn" id="closeTrackInfoBtn" aria-label="关闭">✕</button>
+    </div>
+    <form id="trackInfoForm" class="dialog-form">
+      <div class="form-grid">
+        <label class="field-label">歌名
+          <input type="text" id="trackTitleInput" class="text-input" maxlength="250" required>
+        </label>
+        <label class="field-label">歌手
+          <input type="text" id="trackArtistInput" class="text-input" maxlength="250">
+        </label>
+        <label class="field-label">专辑
+          <input type="text" id="trackAlbumInput" class="text-input" maxlength="250">
+        </label>
+        <label class="field-label">自定义标签（逗号分隔）
+          <input type="text" id="trackTagsInput" class="text-input" maxlength="500" placeholder="例如：纯音乐,夜听,开车">
+        </label>
+      </div>
+      <label class="field-label">备注
+        <input type="text" id="trackNoteInput" class="text-input" maxlength="500" placeholder="记录歌曲说明或来源备注">
+      </label>
+      <div class="field-label">所属歌单（可多选，数据库记录多歌单指向同一首歌）
+        <div class="src-grid" id="trackInfoPlaylists"></div>
+      </div>
+      <div class="dialog-foot">
+        <button type="button" class="pill-btn" id="trackFavToggleBtn">☆ 收藏</button>
+        <button type="button" class="pill-btn" id="cancelTrackInfoBtn">取消</button>
+        <button type="submit" class="primary-btn">保存信息</button>
+      </div>
+    </form>
   </dialog>
 
   <!-- 自定义深色弹窗：编辑/上传 .lrc 歌词 -->

@@ -268,7 +268,7 @@ a:hover{color:var(--text)}
 
 .track-head,.track-row{
   display:grid;
-  grid-template-columns:36px minmax(180px,2.2fr) minmax(90px,1fr) 108px 88px 180px;
+  grid-template-columns:36px minmax(180px,2.2fr) minmax(90px,1fr) 108px 88px 236px;
   align-items:center;
   gap:10px;
   padding:8px 10px;
@@ -568,6 +568,26 @@ a:hover{color:var(--text)}
   background:var(--bg-elev);border:1px solid var(--border);text-align:left;
 }
 .picker-item:hover{border-color:var(--accent);background:var(--accent-soft)}
+.picker-item.selected{border-color:var(--accent);background:var(--accent-soft);color:#dcf9ec}
+.picker-check{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:18px;height:18px;border-radius:5px;margin-right:8px;
+  border:1px solid var(--border-strong);font-size:12px;flex:none;
+}
+.picker-item.selected .picker-check{background:var(--accent-strong);border-color:var(--accent);color:#eefcf5}
+.picker-left{display:flex;align-items:center;min-width:0}
+
+.track-playlists{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px}
+.pl-tag{
+  display:inline-flex;align-items:center;
+  padding:1px 7px;border-radius:6px;font-size:11px;
+  background:#182433;border:1px solid #2b3f57;color:#9cc7ee;
+}
+.pl-tag:hover{border-color:var(--accent);color:#dcf9ec}
+.act-btn.fav-on{color:#f5c86b;border-color:#695428;background:#262015}
+.pill-btn.active{background:var(--accent-soft);border-color:var(--accent);color:#dcf9ec}
+.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+@media (max-width:640px){.form-grid{grid-template-columns:1fr}}
 
 .lyric-textarea{
   width:100%;resize:vertical;min-height:240px;

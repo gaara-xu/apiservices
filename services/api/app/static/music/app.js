@@ -41,6 +41,11 @@ const state = {
   pendingSeekSec: null,
   editingPlaylistId: null,
   pickingTrackForPlaylist: null,
+  pickingPlaylistIds: new Set(),
+  editingTrackInfo: null,
+  editingTrackFavorite: false,
+  editingTrackPlaylistIds: new Set(),
+  libraryFavOnly: false,
   editingLyricTrack: null,
 };
 
@@ -291,6 +296,7 @@ async function loadAndPlayTrack(track, seekSec = null) {
   $('#stageMeta').innerHTML = badges.join('');
 
   $('#stageAddPlaylistBtn').hidden = track.kind !== 'library';
+  $('#stageEditInfoBtn').hidden = track.kind !== 'library';
   $('#stageDownloadBtn').hidden = track.kind !== 'online';
   $('#stageFetchLyricBtn').hidden = track.kind !== 'library';
   $('#stageEditLyricBtn').hidden = track.kind !== 'library';
@@ -298,6 +304,14 @@ async function loadAndPlayTrack(track, seekSec = null) {
   highlightPlayingRow();
   renderQueueDrawer();
   updateMediaSession(track);
+  if (track.kind === 'library' && track.id) {
+    apiFetch(`/library/${track.id}/play`, { method: 'POST' }).then((stat) => {
+      if (track.raw) {
+        track.raw.play_count = stat.play_count;
+        track.raw.last_played_at = stat.last_played_at;
+      }
+    }).catch(() => {});
+  }
   await loadLyricsForTrack(track);
 }
 
@@ -725,18 +739,23 @@ async function startOnlineDownload(token, songLabel, playlistId = null) {
  * ========================================================================= */
 
 /**
- * 加载或按关键词模糊搜索 110 本地曲库。
+ * 加载或按关键词模糊搜索 110 本地曲库（支持仅看收藏筛选）。
  */
 async function refreshLibrary(query = '') {
   try {
     const q = (query || '').trim();
-    const data = await apiFetch(`/library?q=${encodeURIComponent(q)}&limit=300`);
+    const params = new URLSearchParams({ q, limit: '300' });
+    if (state.libraryFavOnly) params.set('favorite', '1');
+    const data = await apiFetch(`/library?${params.toString()}`);
     state.libraryTracks = data.items || [];
-    $('#libraryCountBadge').textContent = String(data.total || 0);
+    if (!state.libraryFavOnly && !q) {
+      $('#libraryCountBadge').textContent = String(data.total || 0);
+    }
     if (state.view === 'library') {
+      const favTip = state.libraryFavOnly ? '（仅看收藏）' : '';
       $('#libraryStatus').textContent = q
-        ? `模糊匹配到 ${state.libraryTracks.length} 首（共 ${data.total} 首）· 点击命中歌词可直跳该句试听`
-        : `共 ${data.total} 首歌曲 · 支持歌名、歌词片段、错别字与拼音/首字母模糊搜索`;
+        ? `模糊匹配到 ${state.libraryTracks.length} 首（共 ${data.total} 首）${favTip}· 点击命中歌词可直跳该句试听`
+        : `共 ${data.total} 首歌曲${favTip} · 数据库记录元数据与多歌单归属，/mp3 目录仅存歌曲与歌词`;
       renderCurrentViewList();
     }
   } catch (err) {
@@ -784,6 +803,9 @@ async function uploadFilesToServer(fileList, playlistId = null) {
     showToast(`上传成功：音频 ${res.uploaded_audio} 首，歌词 ${res.uploaded_lyrics} 份${skipTip}`);
     await refreshLibrary(state.view === 'library' ? $('#searchInput').value : '');
     await loadPlaylists();
+    if (state.view === 'playlist' && state.activePlaylistId) {
+      await loadPlaylistTracks(state.activePlaylistId, $('#searchInput').value);
+    }
   } catch (err) {
     showToast('上传失败：' + err.message);
   }
@@ -1041,40 +1063,117 @@ function openPlaylistDialog(playlist = null) {
 }
 
 /**
- * 打开将指定曲目加入歌单的自定义深色选择弹窗。
+ * 渲染“设置所属歌单”多选弹窗列表。
  */
-function openAddToPlaylistDialog(track) {
-  state.pickingTrackForPlaylist = track;
-  $('#addToPlaylistTitle').textContent = `将《${track.title}》加入歌单`;
+function renderAddToPlaylistList() {
   const list = $('#addToPlaylistList');
   list.innerHTML = '';
   if (!state.playlists.length) {
-    list.innerHTML = '<div style="padding:14px;color:var(--muted);font-size:13px">尚未创建歌单，请先点击左下角“+ 新建歌单”。</div>';
-  } else {
-    state.playlists.forEach((pl) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'picker-item';
-      btn.innerHTML = `<span>${esc(pl.name)}</span><span class="nav-badge">${pl.track_count || 0} 首</span>`;
-      btn.onclick = async () => {
-        try {
-          await apiFetch(`/playlists/${pl.id}/tracks`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ track_ids: [track.id] }),
-          });
-          $('#addToPlaylistDialog').close();
-          showToast(`已加入歌单「${pl.name}」`);
-          await loadPlaylists();
-          if (state.view === 'playlist' && state.activePlaylistId === pl.id) await loadPlaylistTracks(pl.id);
-        } catch (err) {
-          showToast('加入歌单失败：' + err.message);
-        }
-      };
-      list.appendChild(btn);
-    });
+    list.innerHTML = '<div style="padding:14px;color:var(--muted);font-size:13px">尚未创建歌单，请先点击左下角“+ 新建”。</div>';
+    return;
   }
+  state.playlists.forEach((pl) => {
+    const selected = state.pickingPlaylistIds.has(pl.id);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'picker-item' + (selected ? ' selected' : '');
+    btn.innerHTML = `<span class="picker-left"><span class="picker-check">${selected ? '✓' : ''}</span><span>${esc(pl.name)}</span></span><span class="nav-badge">${pl.track_count || 0} 首</span>`;
+    btn.onclick = () => {
+      if (state.pickingPlaylistIds.has(pl.id)) state.pickingPlaylistIds.delete(pl.id);
+      else state.pickingPlaylistIds.add(pl.id);
+      renderAddToPlaylistList();
+    };
+    list.appendChild(btn);
+  });
+}
+
+/**
+ * 打开多选设置单首歌曲所属歌单的弹窗（允许一首歌归属多个歌单）。
+ */
+function openAddToPlaylistDialog(track) {
+  state.pickingTrackForPlaylist = track;
+  state.pickingPlaylistIds = new Set(track.playlist_ids || []);
+  $('#addToPlaylistTitle').textContent = `所属歌单 · ${track.title}`;
+  renderAddToPlaylistList();
   $('#addToPlaylistDialog').showModal();
+}
+
+/**
+ * 渲染歌曲信息弹窗内的多歌单勾选标签。
+ */
+function renderTrackInfoPlaylists() {
+  const box = $('#trackInfoPlaylists');
+  box.innerHTML = '';
+  if (!state.playlists.length) {
+    box.innerHTML = '<span style="font-size:12px;color:var(--muted-2)">暂无歌单，可在左侧新建</span>';
+    return;
+  }
+  state.playlists.forEach((pl) => {
+    const selected = state.editingTrackPlaylistIds.has(pl.id);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'src-chip' + (selected ? ' selected' : '');
+    btn.textContent = (selected ? '✓ ' : '') + pl.name;
+    btn.onclick = () => {
+      if (state.editingTrackPlaylistIds.has(pl.id)) state.editingTrackPlaylistIds.delete(pl.id);
+      else state.editingTrackPlaylistIds.add(pl.id);
+      renderTrackInfoPlaylists();
+    };
+    box.appendChild(btn);
+  });
+}
+
+/**
+ * 打开歌曲总表详情与编辑弹窗（可修改歌名、歌手、专辑、标签、备注、收藏与多歌单归属）。
+ */
+async function openTrackInfoDialog(track) {
+  let detail = track;
+  try {
+    detail = await apiFetch(`/library/${track.id}`);
+  } catch {
+    // 回退使用列表已有字段
+  }
+  state.editingTrackInfo = detail;
+  state.editingTrackFavorite = !!detail.favorite;
+  state.editingTrackPlaylistIds = new Set(detail.playlist_ids || []);
+  $('#trackInfoTitle').textContent = `歌曲信息 · ${detail.title}`;
+  const tech = [
+    detail.file,
+    detail.bitrate_kbps ? `${detail.bitrate_kbps} kbps` : '',
+    detail.sample_rate_hz ? `${(detail.sample_rate_hz / 1000).toFixed(1)} kHz` : '',
+    `播放 ${detail.play_count || 0} 次`,
+    detail.last_played_at ? `最近 ${detail.last_played_at}` : '',
+    detail.lyric_source ? `歌词源:${detail.lyric_source}` : '',
+  ].filter(Boolean).join(' · ');
+  $('#trackInfoMeta').textContent = tech;
+  $('#trackTitleInput').value = detail.title || '';
+  $('#trackArtistInput').value = detail.artist === '未知艺人' ? '' : (detail.artist || '');
+  $('#trackAlbumInput').value = detail.album || '';
+  $('#trackTagsInput').value = detail.tags || '';
+  $('#trackNoteInput').value = detail.note || '';
+  $('#trackFavToggleBtn').textContent = state.editingTrackFavorite ? '★ 已收藏' : '☆ 收藏';
+  $('#trackFavToggleBtn').classList.toggle('active', state.editingTrackFavorite);
+  renderTrackInfoPlaylists();
+  $('#trackInfoDialog').showModal();
+}
+
+/**
+ * 快速切换单首歌曲的收藏状态并刷新视图。
+ */
+async function toggleTrackFavorite(track) {
+  try {
+    const updated = await apiFetch(`/library/${track.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ favorite: !track.favorite }),
+    });
+    track.favorite = updated.favorite;
+    showToast(updated.favorite ? `已收藏《${track.title}》` : `已取消收藏《${track.title}》`);
+    if (state.view === 'library') await refreshLibrary($('#searchInput').value);
+    else if (state.view === 'playlist' && state.activePlaylistId) await loadPlaylistTracks(state.activePlaylistId, $('#searchInput').value);
+  } catch (err) {
+    showToast('更新收藏状态失败：' + err.message);
+  }
 }
 
 /**
@@ -1201,15 +1300,21 @@ function renderCurrentViewList() {
     const matchHtml = item.matched_lyric
       ? `<button type="button" class="match-snippet" title="点击从该句歌词起播">♪ ${esc(item.matched_lyric)}${item.matched_time !== null && item.matched_time !== undefined ? ' · ' + fmtTime(item.matched_time) : ''}</button>`
       : '';
+    const playlistsHtml = (kind === 'library' && Array.isArray(item.playlists) && item.playlists.length)
+      ? `<div class="track-playlists">${item.playlists.map((pl) => `<button type="button" class="pl-tag" data-pl-id="${pl.id}" title="打开歌单「${esc(pl.name)}」">${esc(pl.name)}</button>`).join('')}</div>`
+      : '';
 
-    const metaText = [item.duration || '', item.file_size || fmtBytes(item.size_bytes)].filter(Boolean).join(' · ') || '—';
+    const metaParts = [item.duration || '', item.file_size || fmtBytes(item.size_bytes)];
+    if (kind === 'library' && item.play_count > 0) metaParts.push(`${item.play_count}次`);
+    const metaText = metaParts.filter(Boolean).join(' · ') || '—';
     const srcText = state.view === 'online' ? (item.source || '') : (item.source || (state.view === 'local' ? '本机' : '本地'));
 
     li.innerHTML = `
       <span class="track-idx">${idx + 1}</span>
       <div class="track-main">
         <div class="track-title"><span>${esc(p.title)}</span>${tags.join('')}</div>
-        <div class="track-artist">${esc(p.artist)}</div>
+        <div class="track-artist">${esc(p.artist)}${item.tags ? ` · ${esc(item.tags)}` : ''}</div>
+        ${playlistsHtml}
         ${matchHtml}
       </div>
       <div class="col-album">${esc(p.album || '—')}</div>
@@ -1219,6 +1324,12 @@ function renderCurrentViewList() {
     `;
 
     li.ondblclick = () => playFromList(playableAll, idx);
+    li.querySelectorAll('.pl-tag').forEach((tagBtn) => {
+      tagBtn.onclick = (e) => {
+        e.stopPropagation();
+        switchView('playlist', Number(tagBtn.dataset.plId));
+      };
+    });
     const snippetBtn = li.querySelector('.match-snippet');
     if (snippetBtn) {
       snippetBtn.onclick = (e) => {
@@ -1245,11 +1356,15 @@ function renderCurrentViewList() {
     if (state.view === 'online') {
       mkBtn('下载', '', () => startOnlineDownload(item.token, `${item.song_name} - ${item.singers}`), '下载到 110 /mp3 并自动保存歌词');
     } else if (state.view === 'library') {
-      mkBtn('+歌单', '', () => openAddToPlaylistDialog(item));
+      mkBtn(item.favorite ? '★' : '☆', item.favorite ? 'fav-on' : '', () => toggleTrackFavorite(item), item.favorite ? '取消收藏' : '收藏歌曲');
+      mkBtn('歌单', '', () => openAddToPlaylistDialog(item), '多选设置该歌曲所属歌单');
+      mkBtn('信息', '', () => openTrackInfoDialog(item), '查看或编辑歌曲信息');
       if (!item.has_lyric) mkBtn('补词', '', () => fetchLyricForLocalTrack(item), '免登录在线补全 .lrc 歌词');
       else mkBtn('歌词', '', () => openLyricEditor(item), '查看或替换 .lrc 歌词');
       mkBtn('删除', 'danger', () => deleteLocalTrack(item));
     } else if (state.view === 'playlist') {
+      mkBtn('歌单', '', () => openAddToPlaylistDialog(item), '调整该歌曲所属的多个歌单');
+      mkBtn('信息', '', () => openTrackInfoDialog(item), '查看或编辑歌曲信息');
       if (idx > 0) mkBtn('↑', '', () => movePlaylistTrack(idx, -1), '上移');
       if (idx < items.length - 1) mkBtn('↓', '', () => movePlaylistTrack(idx, 1), '下移');
       mkBtn('移出', 'danger', async () => {
@@ -1441,12 +1556,17 @@ function initEvents() {
     showToast('已保留 1 个默认源');
   };
 
-  // 110 本地曲库上传与扫描
+  // 110 本地曲库上传、收藏筛选与扫描
   $('#uploadTriggerBtn').onclick = () => $('#uploadFilesInput').click();
   $('#uploadFolderTriggerBtn').onclick = () => $('#uploadFolderInput').click();
   $('#uploadFilesInput').onchange = (e) => { uploadFilesToServer(e.target.files); e.target.value = ''; };
   $('#uploadFolderInput').onchange = (e) => { uploadFilesToServer(e.target.files); e.target.value = ''; };
   $('#scanLibraryBtn').onclick = scanLibrary;
+  $('#favOnlyBtn').onclick = () => {
+    state.libraryFavOnly = !state.libraryFavOnly;
+    $('#favOnlyBtn').classList.toggle('active', state.libraryFavOnly);
+    refreshLibrary($('#searchInput').value);
+  };
   $('#playAllLibraryBtn').onclick = () => {
     if (!state.libraryTracks.length) return showToast('曲库为空');
     playFromList(state.libraryTracks.map((t) => toPlayableTrack('library', t)), 0);
@@ -1484,13 +1604,72 @@ function initEvents() {
     await addLocalBrowserFiles(files);
   });
 
-  // 歌单弹窗与操作
+  // 歌单弹窗与多选归属、歌曲信息弹窗操作
   $('#newPlaylistBtn').onclick = () => openPlaylistDialog(null);
   $('#quickCreatePlBtn').onclick = () => { $('#addToPlaylistDialog').close(); openPlaylistDialog(null); };
   $('#closePlaylistDialogBtn').onclick = () => $('#playlistDialog').close();
   $('#cancelPlaylistDialogBtn').onclick = () => $('#playlistDialog').close();
   $('#closeAddPlDialogBtn').onclick = () => $('#addToPlaylistDialog').close();
   $('#cancelAddPlBtn').onclick = () => $('#addToPlaylistDialog').close();
+  $('#saveTrackPlaylistsBtn').onclick = async () => {
+    const track = state.pickingTrackForPlaylist;
+    if (!track) return;
+    try {
+      const res = await apiFetch(`/library/${track.id}/playlists`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playlist_ids: Array.from(state.pickingPlaylistIds) }),
+      });
+      track.playlist_ids = res.playlist_ids;
+      track.playlists = res.playlists;
+      $('#addToPlaylistDialog').close();
+      showToast(`已更新《${track.title}》所属歌单（共 ${res.playlist_ids.length} 个）`);
+      await loadPlaylists();
+      if (state.view === 'library') await refreshLibrary($('#searchInput').value);
+      else if (state.view === 'playlist' && state.activePlaylistId) await loadPlaylistTracks(state.activePlaylistId, $('#searchInput').value);
+    } catch (err) {
+      showToast('保存歌单归属失败：' + err.message);
+    }
+  };
+  $('#closeTrackInfoBtn').onclick = () => $('#trackInfoDialog').close();
+  $('#cancelTrackInfoBtn').onclick = () => $('#trackInfoDialog').close();
+  $('#trackFavToggleBtn').onclick = () => {
+    state.editingTrackFavorite = !state.editingTrackFavorite;
+    $('#trackFavToggleBtn').textContent = state.editingTrackFavorite ? '★ 已收藏' : '☆ 收藏';
+    $('#trackFavToggleBtn').classList.toggle('active', state.editingTrackFavorite);
+  };
+  $('#trackInfoForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const track = state.editingTrackInfo;
+    if (!track) return;
+    try {
+      const updated = await apiFetch(`/library/${track.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: $('#trackTitleInput').value.trim(),
+          artist: $('#trackArtistInput').value.trim(),
+          album: $('#trackAlbumInput').value.trim(),
+          tags: $('#trackTagsInput').value.trim(),
+          note: $('#trackNoteInput').value.trim(),
+          favorite: state.editingTrackFavorite,
+          playlist_ids: Array.from(state.editingTrackPlaylistIds),
+        }),
+      });
+      $('#trackInfoDialog').close();
+      showToast(`已保存《${updated.title}》信息`);
+      await loadPlaylists();
+      if (state.view === 'library') await refreshLibrary($('#searchInput').value);
+      else if (state.view === 'playlist' && state.activePlaylistId) await loadPlaylistTracks(state.activePlaylistId, $('#searchInput').value);
+    } catch (err) {
+      showToast('保存歌曲信息失败：' + err.message);
+    }
+  };
+  $('#uploadToPlaylistBtn').onclick = () => $('#uploadPlaylistFilesInput').click();
+  $('#uploadPlaylistFilesInput').onchange = (e) => {
+    uploadFilesToServer(e.target.files, state.activePlaylistId);
+    e.target.value = '';
+  };
   $('#playlistForm').onsubmit = async (e) => {
     e.preventDefault();
     const name = $('#playlistNameInput').value.trim();
@@ -1574,6 +1753,9 @@ function initEvents() {
   $('#closeStageBtn').onclick = () => toggleLyricsStage(false);
   $('#stageAddPlaylistBtn').onclick = () => {
     if (state.currentTrack?.kind === 'library') openAddToPlaylistDialog(state.currentTrack.raw);
+  };
+  $('#stageEditInfoBtn').onclick = () => {
+    if (state.currentTrack?.kind === 'library') openTrackInfoDialog(state.currentTrack.raw);
   };
   $('#stageDownloadBtn').onclick = () => {
     if (state.currentTrack?.kind === 'online') startOnlineDownload(state.currentTrack.token, `${state.currentTrack.title} - ${state.currentTrack.artist}`);

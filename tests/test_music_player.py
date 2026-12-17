@@ -77,40 +77,84 @@ class _FakeCursor:
         self._rows = []
         self.rowcount = 0
 
-        if s.startswith('SELECT id, source FROM music_tracks WHERE rel_path_hash='):
+        if s.startswith('SELECT id, source, title, artist, album, lyric_source FROM music_tracks WHERE rel_path_hash='):
             h = params[0]
             self._rows = [
-                {'id': t['id'], 'source': t['source']}
+                {
+                    'id': t['id'],
+                    'source': t['source'],
+                    'title': t['title'],
+                    'artist': t['artist'],
+                    'album': t['album'],
+                    'lyric_source': t.get('lyric_source', ''),
+                }
                 for t in self.db.tracks.values()
                 if t['rel_path_hash'] == h
             ]
         elif s.startswith('INSERT INTO music_tracks('):
             cols = [
-                'id', 'rel_path', 'rel_path_hash', 'lyric_rel_path', 'title', 'artist', 'album',
-                'source', 'ext', 'size_bytes', 'duration_sec', 'file_mtime_ns', 'lyric_text',
-                'lyric_lines_json', 'title_pinyin', 'title_initials', 'artist_pinyin', 'lyric_pinyin',
+                'id', 'rel_path', 'rel_path_hash', 'lyric_rel_path', 'lyric_source', 'title', 'artist', 'album',
+                'source', 'playlist_ids_json', 'ext', 'size_bytes', 'duration_sec', 'bitrate_kbps',
+                'sample_rate_hz', 'file_mtime_ns', 'lyric_text', 'lyric_lines_json', 'title_pinyin',
+                'title_initials', 'artist_pinyin', 'lyric_pinyin',
             ]
             row = dict(zip(cols, params))
-            row['created_at'] = '2026-12-12 20:00:00'
-            row['updated_at'] = '2026-12-12 20:00:00'
+            row.setdefault('favorite', 0)
+            row.setdefault('play_count', 0)
+            row.setdefault('last_played_at', None)
+            row.setdefault('tags', '')
+            row.setdefault('note', '')
+            row['created_at'] = '2026-12-17 13:00:00'
+            row['updated_at'] = '2026-12-17 13:00:00'
             self.db.tracks[row['id']] = row
+            self.rowcount = 1
+        elif s.startswith('UPDATE music_tracks SET playlist_ids_json='):
+            pl_json, tid = params
+            if tid in self.db.tracks:
+                self.db.tracks[tid]['playlist_ids_json'] = pl_json
+                self.rowcount = 1
+        elif s.startswith('UPDATE music_tracks SET play_count=play_count+1'):
+            played_at, tid = params
+            if tid in self.db.tracks:
+                self.db.tracks[tid]['play_count'] = int(self.db.tracks[tid].get('play_count') or 0) + 1
+                self.db.tracks[tid]['last_played_at'] = played_at
+                self.rowcount = 1
+        elif s.startswith('UPDATE music_tracks SET title=%s, artist=%s, album=%s, favorite=%s, tags=%s, note=%s, title_pinyin=%s'):
+            keys = ['title', 'artist', 'album', 'favorite', 'tags', 'note', 'title_pinyin', 'title_initials', 'artist_pinyin']
+            tid = params[-1]
+            row = self.db.tracks[tid]
+            for k, v in zip(keys, params[:-1]):
+                row[k] = v
+            self.rowcount = 1
+        elif s.startswith('UPDATE music_tracks SET title=%s, artist=%s, album=%s, favorite=%s, tags=%s, note=%s WHERE id='):
+            keys = ['title', 'artist', 'album', 'favorite', 'tags', 'note']
+            tid = params[-1]
+            row = self.db.tracks[tid]
+            for k, v in zip(keys, params[:-1]):
+                row[k] = v
             self.rowcount = 1
         elif s.startswith('UPDATE music_tracks SET'):
             tid = params[-1]
             row = self.db.tracks[tid]
             keys = [
-                'rel_path', 'lyric_rel_path', 'title', 'artist', 'album', 'source', 'ext',
-                'size_bytes', 'duration_sec', 'file_mtime_ns', 'lyric_text', 'lyric_lines_json',
-                'title_pinyin', 'title_initials', 'artist_pinyin', 'lyric_pinyin',
+                'rel_path', 'lyric_rel_path', 'lyric_source', 'title', 'artist', 'album', 'source', 'ext',
+                'size_bytes', 'duration_sec', 'bitrate_kbps', 'sample_rate_hz', 'file_mtime_ns', 'lyric_text',
+                'lyric_lines_json', 'title_pinyin', 'title_initials', 'artist_pinyin', 'lyric_pinyin',
             ]
             for k, v in zip(keys, params[:-1]):
                 row[k] = v
             self.rowcount = 1
+        elif s.startswith('SELECT play_count, last_played_at FROM music_tracks WHERE id='):
+            row = self.db.tracks.get(params[0])
+            self._rows = [{'play_count': row.get('play_count', 0), 'last_played_at': row.get('last_played_at')}] if row else []
         elif s.startswith('SELECT * FROM music_tracks WHERE id='):
             row = self.db.tracks.get(params[0])
             self._rows = [dict(row)] if row else []
-        elif s.startswith('SELECT id, rel_path, lyric_rel_path, title,'):
-            self._rows = [dict(t) for t in self.db.tracks.values()]
+        elif s.startswith('SELECT id FROM music_tracks WHERE id='):
+            row = self.db.tracks.get(params[0])
+            self._rows = [{'id': row['id']}] if row else []
+        elif s == 'SELECT id FROM music_tracks':
+            self._rows = [{'id': tid} for tid in self.db.tracks]
         elif s.startswith('SELECT id, rel_path, lyric_rel_path, file_mtime_ns'):
             self._rows = [dict(t) for t in self.db.tracks.values()]
         elif s.startswith('SELECT * FROM music_tracks ORDER BY'):
@@ -122,9 +166,6 @@ class _FakeCursor:
                 for key in [k for k in self.db.playlist_items if k[1] == tid]:
                     del self.db.playlist_items[key]
                 self.rowcount = 1
-        elif s.startswith('SELECT id FROM music_tracks WHERE id='):
-            row = self.db.tracks.get(params[0])
-            self._rows = [{'id': row['id']}] if row else []
         elif s.startswith('SELECT p.id, p.name, p.description'):
             out = []
             for pid in sorted(self.db.playlists):
@@ -132,6 +173,8 @@ class _FakeCursor:
                 p['track_count'] = sum(1 for k in self.db.playlist_items if k[0] == pid)
                 out.append(p)
             self._rows = out
+        elif s.startswith('SELECT id, name FROM music_playlists'):
+            self._rows = [{'id': pid, 'name': self.db.playlists[pid]['name']} for pid in sorted(self.db.playlists)]
         elif s.startswith('SELECT id, name, description FROM music_playlists'):
             self._rows = [dict(self.db.playlists[pid]) for pid in sorted(self.db.playlists)]
         elif s.startswith('SELECT id FROM music_playlists WHERE name=%s AND id!=%s'):
@@ -153,8 +196,8 @@ class _FakeCursor:
                 'id': pid,
                 'name': params[0],
                 'description': params[1],
-                'created_at': '2026-12-12 20:00:00',
-                'updated_at': '2026-12-12 20:00:00',
+                'created_at': '2026-12-17 13:00:00',
+                'updated_at': '2026-12-17 13:00:00',
             }
             self.lastrowid = pid
             self.rowcount = 1
@@ -171,6 +214,17 @@ class _FakeCursor:
                 for key in [k for k in self.db.playlist_items if k[0] == pid]:
                     del self.db.playlist_items[key]
                 self.rowcount = 1
+        elif s.startswith('SELECT track_id, playlist_id FROM music_playlist_items WHERE track_id IN'):
+            target_set = set(params)
+            items = [v for v in self.db.playlist_items.values() if v['track_id'] in target_set]
+            items.sort(key=lambda x: (x['track_id'], x['playlist_id']))
+            self._rows = [{'track_id': it['track_id'], 'playlist_id': it['playlist_id']} for it in items]
+        elif s.startswith('SELECT playlist_id FROM music_playlist_items WHERE track_id='):
+            tid = params[0]
+            self._rows = [{'playlist_id': v['playlist_id']} for v in self.db.playlist_items.values() if v['track_id'] == tid]
+        elif s.startswith('SELECT track_id FROM music_playlist_items WHERE playlist_id='):
+            pid = int(params[0])
+            self._rows = [{'track_id': v['track_id']} for v in self.db.playlist_items.values() if v['playlist_id'] == pid]
         elif s.startswith('SELECT COALESCE(MAX(position), -1) + 1 AS pos'):
             pid = int(params[0])
             positions = [v['position'] for k, v in self.db.playlist_items.items() if k[0] == pid]
@@ -195,13 +249,6 @@ class _FakeCursor:
             items = [v for k, v in self.db.playlist_items.items() if k[0] == pid and k[1] in self.db.tracks]
             items.sort(key=lambda x: x['position'])
             self._rows = [dict(self.db.tracks[it['track_id']], position=it['position']) for it in items]
-        elif s.startswith('SELECT i.playlist_id, t.rel_path FROM music_playlist_items'):
-            items = [v for k, v in self.db.playlist_items.items() if k[1] in self.db.tracks]
-            items.sort(key=lambda x: (x['playlist_id'], x['position']))
-            self._rows = [
-                {'playlist_id': it['playlist_id'], 'rel_path': self.db.tracks[it['track_id']]['rel_path']}
-                for it in items
-            ]
         else:
             raise AssertionError(f'测试桩未覆盖的 SQL: {s}')
 
@@ -419,15 +466,10 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertEqual(track['file'], '周杰伦 - 青花瓷.mp3')
         self.assertEqual(track['lyric_file'], '周杰伦 - 青花瓷.lrc')
 
-        # 核验 mp3/ 目录绝对纯净：只存在这两个文件，不存在 .part 或 .json
+        # 核验 mp3/ 目录绝对纯净：只存在这两个文件，且不再生成冗余 library.json
         mp3_entries = sorted(p.name for p in self.mp3_root.iterdir())
         self.assertEqual(mp3_entries, ['周杰伦 - 青花瓷.lrc', '周杰伦 - 青花瓷.mp3'])
-
-        # 核验 JSON 结构快照落在 source/music/library.json
-        manifest_file = self.state_root / 'library.json'
-        self.assertTrue(manifest_file.is_file())
-        manifest = json.loads(manifest_file.read_text('utf-8'))
-        self.assertEqual(manifest['tracks'][0]['file'], '周杰伦 - 青花瓷.mp3')
+        self.assertFalse((self.state_root / 'library.json').exists())
 
         # 同名音频不覆盖返回 409
         r_dup = self.client.post(
@@ -448,33 +490,110 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertEqual(r_search.status_code, 200)
         self.assertEqual(len(r_search.json()['items']), 1)
         self.assertAlmostEqual(r_search.json()['items'][0]['matched_time'], 25.8, places=1)
+        self.assertEqual(r_search.json()['items'][0]['lyric_source'], 'lrc_file')
 
-        # 播放与附件下载本地音频
+        # 播放与附件下载本地音频，并记录播放次数
         tid = track['id']
         r_play = self.client.get(f'/api/v1/music/library/{tid}/audio')
         self.assertEqual(r_play.status_code, 200)
         self.assertEqual(r_play.content, b'FAKE_MP3_PAYLOAD_DATA')
         r_dl = self.client.get(f'/api/v1/music/library/{tid}/audio?download=1')
         self.assertIn('attachment;', r_dl.headers.get('content-disposition', ''))
+        r_stat = self.client.post(f'/api/v1/music/library/{tid}/play')
+        self.assertEqual(r_stat.status_code, 200)
+        self.assertEqual(r_stat.json()['play_count'], 1)
+        self.assertIsNotNone(r_stat.json()['last_played_at'])
 
-        # 歌单创建、加歌、查询、排序、移除、删除（不删磁盘原文件）
-        r_pl = self.client.post('/api/v1/music/playlists', json={'name': '夜听', 'description': '安静听歌'})
-        self.assertEqual(r_pl.status_code, 201)
-        pid = r_pl.json()['id']
-        self.assertEqual(self.client.post('/api/v1/music/playlists', json={'name': '夜听'}).status_code, 409)
-        self.assertEqual(self.client.post(f'/api/v1/music/playlists/{pid}/tracks', json={'track_ids': [tid]}).json()['added'], 1)
+        # 多个歌单指向同一首歌曲（DJ + 当前在听），mp3 目录仍仅保留唯一原文件
+        r_pl1 = self.client.post('/api/v1/music/playlists', json={'name': 'DJ', 'description': '节奏'})
+        r_pl2 = self.client.post('/api/v1/music/playlists', json={'name': '当前在听', 'description': '常听'})
+        self.assertEqual(r_pl1.status_code, 201)
+        self.assertEqual(r_pl2.status_code, 201)
+        pid1, pid2 = r_pl1.json()['id'], r_pl2.json()['id']
+        self.assertEqual(self.client.post('/api/v1/music/playlists', json={'name': 'DJ'}).status_code, 409)
 
-        pl_tracks = self.client.get(f'/api/v1/music/playlists/{pid}/tracks?q=青花').json()['items']
-        self.assertEqual(len(pl_tracks), 1)
-        manifest2 = json.loads(manifest_file.read_text('utf-8'))
-        self.assertEqual(manifest2['playlists'][0]['files'], ['周杰伦 - 青花瓷.mp3'])
+        # 通过多歌单接口一次性归属两个歌单，同步落库 music_tracks.playlist_ids_json
+        r_set_pl = self.client.put(f'/api/v1/music/library/{tid}/playlists', json={'playlist_ids': [pid1, pid2]})
+        self.assertEqual(r_set_pl.status_code, 200)
+        self.assertEqual(r_set_pl.json()['playlist_ids'], [pid1, pid2])
+        self.assertEqual([p['name'] for p in r_set_pl.json()['playlists']], ['DJ', '当前在听'])
+        self.assertEqual(json.loads(self.fake_db.tracks[tid]['playlist_ids_json']), [pid1, pid2])
+        self.assertEqual(sorted(p.name for p in self.mp3_root.iterdir()), ['周杰伦 - 青花瓷.lrc', '周杰伦 - 青花瓷.mp3'])
 
-        self.assertEqual(self.client.delete(f'/api/v1/music/playlists/{pid}').status_code, 200)
+        # 两个歌单均可查到同一首歌曲，且歌曲自身携带全部所属歌单列表
+        pl1_tracks = self.client.get(f'/api/v1/music/playlists/{pid1}/tracks?q=青花').json()['items']
+        pl2_tracks = self.client.get(f'/api/v1/music/playlists/{pid2}/tracks').json()['items']
+        self.assertEqual(len(pl1_tracks), 1)
+        self.assertEqual(len(pl2_tracks), 1)
+        self.assertEqual(pl1_tracks[0]['id'], pl2_tracks[0]['id'])
+        self.assertEqual(pl1_tracks[0]['playlist_ids'], [pid1, pid2])
+
+        # 编辑歌曲总表信息（歌名、专辑、收藏、标签、备注）并验证按收藏/标签/歌单筛选
+        r_patch = self.client.patch(
+            f'/api/v1/music/library/{tid}',
+            json={
+                'title': '青花瓷 (Live)',
+                'album': '我很忙',
+                'favorite': True,
+                'tags': '中国风,经典',
+                'note': '循环必备',
+            },
+        )
+        self.assertEqual(r_patch.status_code, 200)
+        patched = r_patch.json()
+        self.assertEqual(patched['title'], '青花瓷 (Live)')
+        self.assertTrue(patched['favorite'])
+        self.assertEqual(patched['tags'], '中国风,经典')
+        self.assertEqual(patched['note'], '循环必备')
+        self.assertEqual(patched['playlist_ids'], [pid1, pid2])
+
+        self.assertEqual(len(self.client.get('/api/v1/music/library?favorite=1').json()['items']), 1)
+        self.assertEqual(len(self.client.get('/api/v1/music/library?tag=中国风').json()['items']), 1)
+        self.assertEqual(len(self.client.get(f'/api/v1/music/library?playlist_id={pid2}').json()['items']), 1)
+        self.assertEqual(len(self.client.get('/api/v1/music/library?playlist_id=0').json()['items']), 0)
+
+        # 删除歌单 DJ 后：歌曲原文件仍在、仍归属“当前在听”，且总表 playlist_ids_json 自动更新为 [pid2]
+        self.assertEqual(self.client.delete(f'/api/v1/music/playlists/{pid1}').status_code, 200)
         self.assertTrue((self.mp3_root / '周杰伦 - 青花瓷.mp3').is_file())
+        detail_after = self.client.get(f'/api/v1/music/library/{tid}').json()
+        self.assertEqual(detail_after['playlist_ids'], [pid2])
+        self.assertEqual(json.loads(self.fake_db.tracks[tid]['playlist_ids_json']), [pid2])
+
+        # 上传新歌时直接指定多个 playlist_ids（逗号分隔）
+        r_pl3 = self.client.post('/api/v1/music/playlists', json={'name': '钢琴曲'})
+        pid3 = r_pl3.json()['id']
+        r_up2 = self.client.post(
+            '/api/v1/music/library/upload',
+            data={'playlist_ids': f'{pid2},{pid3}'},
+            files=[('files', ('夜的钢琴曲五.mp3', b'FAKE_PIANO_DATA', 'audio/mpeg'))],
+        )
+        self.assertEqual(r_up2.status_code, 201)
+        track2 = r_up2.json()['items'][0]
+        self.assertEqual(track2['playlist_ids'], [pid2, pid3])
 
         # 删除曲目同步移除磁盘音频与 .lrc
         self.assertEqual(self.client.delete(f'/api/v1/music/library/{tid}').status_code, 200)
+        self.assertEqual(self.client.delete(f'/api/v1/music/library/{track2["id"]}').status_code, 200)
         self.assertEqual(list(self.mp3_root.iterdir()), [])
+
+    def test_auto_scan_when_db_empty_and_migration_019_valid(self):
+        """当数据库曲库为空但 /mp3 已有音频时，访问曲库自动扫描入库，且 019 迁移语句结构有效。"""
+        (self.mp3_root / '陈奕迅 - 富士山下.mp3').write_bytes(b'FAKE_AUDIO_BYTES')
+        (self.mp3_root / '陈奕迅 - 富士山下.lrc').write_text('[00:10.00]拦路雨偏似雪花\n', encoding='utf-8')
+        resp = self.client.get('/api/v1/music/library')
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data['total'], 1)
+        self.assertEqual(data['items'][0]['file'], '陈奕迅 - 富士山下.mp3')
+        self.assertEqual(data['items'][0]['playlist_ids'], [])
+        self.assertEqual(sorted(p.name for p in self.mp3_root.iterdir()), ['陈奕迅 - 富士山下.lrc', '陈奕迅 - 富士山下.mp3'])
+
+        mig = (ROOT / 'services/api/migrations/019_music_track_info.sql').read_text(encoding='utf-8')
+        stmts = [s.strip() for s in mig.split(';') if s.strip()]
+        self.assertEqual(len(stmts), 3)
+        self.assertIn('playlist_ids_json', stmts[0])
+        self.assertIn('idx_music_playlist_track', stmts[1])
+        self.assertIn('UPDATE music_tracks', stmts[2])
 
     def test_music_frontend_assets_comply_with_constraints(self):
         html = self.client.get('/music').text

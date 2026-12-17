@@ -487,8 +487,6 @@ async function loadCharts() {
     const data = await apiFetch('/charts');
     state.charts = data.charts || [];
     state.chartsUpdatedAt = data.updated_at || '';
-    const count = state.charts.filter((c) => (c.items || []).length > 0).length;
-    $('#onlineCountBadge').textContent = `${count || 4}榜`;
     if (state.view === 'online' && !state.onlineSearchActive) {
       renderChartsGrid();
     }
@@ -557,6 +555,7 @@ function renderChartsGrid() {
     };
 
     const ol = card.querySelector('.chart-list');
+    ol.style.setProperty('--chart-rows', String(Math.max(1, Math.ceil(items.length / 2))));
     items.forEach((item, idx) => {
       const p = playableList[idx];
       const li = document.createElement('li');
@@ -613,7 +612,6 @@ async function loadSourcesMeta() {
   try {
     const data = await apiFetch('/sources');
     state.sourcesMeta = data;
-    $('#onlineCountBadge').textContent = `${data.sources.length}源`;
     if ($('#totalSourceCount')) $('#totalSourceCount').textContent = String(data.sources.length);
     const saved = JSON.parse(localStorage.getItem('music_selected_sources') || 'null');
     const validIds = new Set(data.sources.map((s) => s.id));

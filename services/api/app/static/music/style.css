@@ -598,7 +598,7 @@ a:hover{color:var(--text)}
 .charts-updated{color:var(--muted-2);font-variant-numeric:tabular-nums}
 .charts-grid{
   display:grid;
-  grid-template-columns:repeat(2,minmax(0,1fr));
+  grid-template-columns:1fr;
   gap:14px;
 }
 .chart-card{
@@ -611,15 +611,19 @@ a:hover{color:var(--text)}
 }
 .chart-card-head{
   display:flex;align-items:center;justify-content:space-between;gap:8px;
-  padding:11px 14px;
+  padding:10px 14px;
   border-bottom:1px solid var(--border);
   background:#121822;
 }
 .chart-card-title{display:flex;align-items:center;gap:8px;min-width:0}
 .chart-card-title h2{margin:0;font-size:15px;font-weight:650;white-space:nowrap}
 .chart-list{
-  list-style:none;margin:0;padding:4px 6px 8px;
-  max-height:460px;overflow-y:auto;
+  list-style:none;margin:0;padding:6px 10px 8px;
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  grid-template-rows:repeat(var(--chart-rows,10),auto);
+  grid-auto-flow:column;
+  column-gap:16px;
 }
 .chart-item{
   display:grid;
@@ -630,7 +634,6 @@ a:hover{color:var(--text)}
   border-radius:8px;
   border-bottom:1px solid #171f2a;
 }
-.chart-item:last-child{border-bottom:none}
 .chart-item:hover{background:var(--bg-elev)}
 .chart-item.playing{background:var(--accent-soft)}
 .chart-rank{
@@ -648,9 +651,13 @@ a:hover{color:var(--text)}
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px;
 }
 .chart-actions{display:flex;align-items:center;gap:5px;flex:none}
-@media (max-width:1020px){
-  .charts-grid{grid-template-columns:1fr}
-  .chart-list{max-height:380px}
+@media (max-width:920px){
+  .chart-list{
+    grid-template-columns:1fr;
+    grid-template-rows:auto;
+    grid-auto-flow:row;
+    column-gap:0;
+  }
 }
 
 .lyric-textarea{

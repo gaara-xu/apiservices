@@ -244,12 +244,17 @@ class MusicChartsTests(unittest.TestCase):
         self.assertTrue(any(f.endswith('.lrc') for f in mp3_files))
 
     def test_frontend_renamed_to_home_with_charts_section(self):
-        """验证前端导航已更名为首页且包含排行榜区域，符合禁外部 CDN / 禁 MV / 禁原生弹窗约束。"""
+        """验证前端导航已更名为首页（无 4榜 徽章）、榜单列表两列排布，符合合规约束。"""
         html = self.client.get('/music').text
+        css = self.client.get('/music/static/style.css').text
         js = self.client.get('/music/static/app.js').text
         self.assertIn('<span>首页</span>', html)
+        self.assertNotIn('4榜', html)
+        self.assertNotIn('onlineCountBadge', html)
+        self.assertNotIn('onlineCountBadge', js)
         self.assertIn('id="chartsSection"', html)
         self.assertIn('id="refreshChartsBtn"', html)
+        self.assertIn('grid-template-columns:repeat(2,minmax(0,1fr))', css)
         self.assertIn('/charts/refresh', js)
         self.assertNotIn('<video', html.lower())
         self.assertNotIn('<select', html.lower())

@@ -120,6 +120,11 @@ class _FakeCursor:
             row['updated_at'] = '2026-12-17 13:00:00'
             self.db.tracks[row['id']] = row
             self.rowcount = 1
+        elif s.startswith('UPDATE music_tracks SET favorite=%s WHERE id='):
+            fav, tid = params
+            if tid in self.db.tracks:
+                self.db.tracks[tid]['favorite'] = int(fav)
+                self.rowcount = 1
         elif s.startswith('UPDATE music_tracks SET playlist_ids_json='):
             pl_json, tid = params
             if tid in self.db.tracks:

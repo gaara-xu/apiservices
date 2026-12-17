@@ -123,7 +123,7 @@
         <!-- 首页默认四大排行榜模块（酷我热歌/飙升 + 网易云热歌/飙升） -->
         <div class="charts-section" id="chartsSection">
           <div class="charts-meta-bar">
-            <span class="charts-hint">点击试听自动下载低音质至临时目录缓存播放；点击下载默认按最高音质自动顺序降级存至 110 曲库</span>
+            <span class="charts-hint">双击曲目即刻试听（低音质临时缓存）；右键曲目可下载最高音质或添加进收藏夹（已存在仅更新数据库指向关系，不重复下载）</span>
             <span class="charts-updated" id="chartsUpdatedAt">缓存加载中…</span>
           </div>
           <div class="charts-grid" id="chartsGrid"></div>
@@ -364,6 +364,9 @@
       <button type="button" class="primary-btn danger" id="confirmOkBtn">确认继续</button>
     </div>
   </dialog>
+
+  <!-- 自定义纯深色右键上下文菜单（下载 / 添加进收藏夹） -->
+  <div class="ctx-menu" id="trackContextMenu" role="menu" hidden></div>
 
   <audio id="audio" preload="metadata"></audio>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>

@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -328,8 +329,78 @@ class MusicChartsTests(unittest.TestCase):
         mock_resolve.assert_not_called()
         self.assertTrue(music_player.DOWNLOADS.get('dl-u4')['duplicate'])
 
+    def test_collect_to_favorites_downloads_when_missing_and_updates_db_only_when_exists(self):
+        """添加进收藏夹：曲库不存在时默认下载并写入收藏/歌单；已存在时零下载同步仅更新数据库指向关系。"""
+        charts = self.client.get('/api/v1/music/charts').json()['charts']
+        item = charts[0]['items'][0]
+        pl1 = self.client.post('/api/v1/music/playlists', json={'name': '日常收藏'}).json()
+        pl2 = self.client.post('/api/v1/music/playlists', json={'name': '车载歌单'}).json()
+        pl3 = self.client.post('/api/v1/music/playlists', json={'name': '深夜循环'}).json()
+
+        # 1. 曲库尚未存在时：调用添加收藏夹触发默认下载任务并写入 favorite=True 与 pl1 指向关系
+        cand_mp3 = [{
+            'source_id': 'KuwoMusicClient', 'source_short': '酷我', 'region': 'cn',
+            'url': 'https://example.test/fav.mp3', 'ext': 'mp3', 'size_bytes': 4096,
+            'lyric': '[00:02.00]收藏测试歌词\n', 'headers': {}, 'cookies': {}, 'match_score': 95.0, 'quality_score': (2, 4096),
+        }]
+        with mock.patch('app.music_player.resolve_best_quality_candidates', return_value=cand_mp3), \
+             mock.patch('app.music_player._stream_download_to_part', side_effect=lambda c, p, on_progress=None: (p.write_bytes(b'A' * 4096), 4096)[1]):
+            music_player._run_chart_download_task('dl-fav-1', item, [pl1['id']], favorite=True, skip_if_exists=True)
+
+        tid = music_player.DOWNLOADS.get('dl-fav-1')['track_id']
+        detail1 = self.client.get(f'/api/v1/music/library/{tid}').json()
+        self.assertTrue(detail1['favorite'])
+        self.assertEqual(detail1['playlist_ids'], [pl1['id']])
+        audio_before = sorted(p.name for p in self.mp3_root.iterdir() if not p.name.endswith('.lrc'))
+        self.assertEqual(len(audio_before), 1)
+
+        # 2. 曲库已存在（哪怕当前仍是 MP3）：右键添加到另一个收藏夹 pl2，必须零下载同步只更新数据库指向关系并清试听缓存
+        pdir = self.state_root / 'tmp' / 'preview'
+        pdir.mkdir(parents=True, exist_ok=True)
+        prev_file = pdir / f"kuwo_hot_{item['item_id']}.mp3"
+        prev_file.write_bytes(b'PREVIEW')
+
+        with mock.patch('app.music_player._run_chart_download_task') as mock_bg, \
+             mock.patch('app.music_player.resolve_best_quality_candidates') as mock_resolve:
+            r_link = self.client.post('/api/v1/music/charts/download', json={
+                'chart_id': 'kuwo_hot',
+                'item_id': item['item_id'],
+                'playlist_ids': [pl2['id']],
+                'favorite': False,
+                'skip_if_exists': True,
+            })
+        self.assertEqual(r_link.status_code, 200)
+        body = r_link.json()
+        self.assertTrue(body['already_exists'])
+        self.assertIsNone(body['download_id'])
+        self.assertEqual(body['track_id'], tid)
+        self.assertEqual(body['playlist_ids'], [pl1['id'], pl2['id']])
+        self.assertGreaterEqual(body['removed_preview_files'], 1)
+        self.assertFalse(prev_file.exists())
+        mock_bg.assert_not_called()
+        mock_resolve.assert_not_called()
+        self.assertEqual(sorted(p.name for p in self.mp3_root.iterdir() if not p.name.endswith('.lrc')), audio_before)
+
+        # 3. 在线搜索接口同样支持 skip_if_exists=True 命中已存在曲目零下载追加歌单指向关系
+        fake_song = types.SimpleNamespace(
+            song_name=item['song_name'], singers=item['singers'], album=item.get('album', ''),
+            ext='mp3', download_url='https://example.test/unused.mp3', lyric='', file_size_bytes=4096,
+        )
+        token = music_player.REGISTRY.add(fake_song, 'KuwoMusicClient', types.SimpleNamespace())
+        with mock.patch('app.music_player._run_download_task') as mock_online_bg:
+            r_online = self.client.post('/api/v1/music/downloads', json={
+                'token': token,
+                'playlist_ids': [pl3['id']],
+                'favorite': True,
+                'skip_if_exists': True,
+            })
+        self.assertEqual(r_online.status_code, 200)
+        self.assertTrue(r_online.json()['already_exists'])
+        self.assertEqual(r_online.json()['playlist_ids'], [pl1['id'], pl2['id'], pl3['id']])
+        mock_online_bg.assert_not_called()
+
     def test_frontend_renamed_to_home_with_charts_section(self):
-        """验证前端导航已更名为首页（无 4榜 徽章）、榜单列表两列排布，符合合规约束。"""
+        """验证前端首页四榜 2×2 双列卡片内再分两列、去行内按钮、双击试听与自定义深色右键菜单，符合合规约束。"""
         html = self.client.get('/music').text
         css = self.client.get('/music/static/style.css').text
         js = self.client.get('/music/static/app.js').text
@@ -339,7 +410,16 @@ class MusicChartsTests(unittest.TestCase):
         self.assertNotIn('onlineCountBadge', js)
         self.assertIn('id="chartsSection"', html)
         self.assertIn('id="refreshChartsBtn"', html)
-        self.assertIn('grid-template-columns:repeat(2,minmax(0,1fr))', css)
+        self.assertIn('id="trackContextMenu"', html)
+        # 外层 .charts-grid 与内层 .chart-list 均采用双列排布
+        self.assertGreaterEqual(css.count('grid-template-columns:repeat(2,minmax(0,1fr))'), 2)
+        # 已去掉排行榜行内试听/下载按钮，改由双击试听 + 右键下载/添加收藏夹
+        self.assertNotIn('chart-actions', js)
+        self.assertNotIn('c-play', js)
+        self.assertNotIn('c-dl', js)
+        self.assertIn('openTrackContextMenu', js)
+        self.assertIn('collectRemoteTrack', js)
+        self.assertIn('skip_if_exists: true', js)
         self.assertIn('/charts/refresh', js)
         self.assertNotIn('<video', html.lower())
         self.assertNotIn('<select', html.lower())

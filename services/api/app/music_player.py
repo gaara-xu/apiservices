@@ -925,14 +925,18 @@ class DownloadRequest(BaseModel):
     token: str = Field(min_length=4, max_length=64)
     playlist_id: int | None = None
     playlist_ids: list[int] | None = None
+    favorite: bool = False
+    skip_if_exists: bool = False
 
 
 class ChartDownloadRequest(BaseModel):
-    """排行榜曲目下载请求：无需选择品质，后台按最高音质自动顺序降级下载。"""
+    """排行榜曲目下载/收藏请求：默认按最高音质自动顺序降级下载；skip_if_exists=True 时曲库已存在则仅更新数据库指向关系不重复下载。"""
     chart_id: str = Field(min_length=2, max_length=64)
     item_id: str = Field(min_length=4, max_length=64)
     playlist_id: int | None = None
     playlist_ids: list[int] | None = None
+    favorite: bool = False
+    skip_if_exists: bool = False
 
 
 class TrackMetadataUpdate(BaseModel):
@@ -1054,8 +1058,14 @@ async def get_chart_track_lyric(chart_id: str, item_id: str):
     return {'lyric': lyric}
 
 
-def _run_chart_download_task(download_id: str, item: dict[str, Any], playlist_ids: list[int]) -> None:
-    """后台按最高品质顺序降级下载排行榜曲目：立即清试听缓存，保证 /resources/mp3 磁盘仅保留唯一音源文件。"""
+def _run_chart_download_task(
+    download_id: str,
+    item: dict[str, Any],
+    playlist_ids: list[int],
+    favorite: bool = False,
+    skip_if_exists: bool = False,
+) -> None:
+    """后台按最高品质顺序降级下载排行榜曲目：立即清试听缓存，保证 /resources/mp3 磁盘仅保留唯一音源文件，并写入收藏/歌单指向关系。"""
     song_name = str(item.get('song_name') or '未知曲目').strip()
     singers = str(item.get('singers') or '').strip()
     album = str(item.get('album') or '').strip()
@@ -1069,9 +1079,17 @@ def _run_chart_download_task(download_id: str, item: dict[str, Any], playlist_id
         delete_preview_cache(chart_id=chart_id, item_id=item_id, song_name=song_name, singers=singers)
         with song_lock:
             existing_disk = _find_existing_song_on_disk(song_name, singers)
-            if existing_disk and existing_disk['ext'] in LOSSLESS_EXTS:
+            if existing_disk and (skip_if_exists or existing_disk['ext'] in LOSSLESS_EXTS):
                 _reuse_existing_unique_track(
-                    download_id, existing_disk, song_name, singers, album, playlist_ids, raw_lrc='', lyric_src='',
+                    download_id,
+                    existing_disk,
+                    song_name,
+                    singers,
+                    album,
+                    playlist_ids,
+                    raw_lrc='',
+                    lyric_src='',
+                    favorite=favorite,
                 )
                 return
 
@@ -1080,7 +1098,15 @@ def _run_chart_download_task(download_id: str, item: dict[str, Any], playlist_id
             if not candidates:
                 if existing_disk:
                     _reuse_existing_unique_track(
-                        download_id, existing_disk, song_name, singers, album, playlist_ids, raw_lrc='', lyric_src='',
+                        download_id,
+                        existing_disk,
+                        song_name,
+                        singers,
+                        album,
+                        playlist_ids,
+                        raw_lrc='',
+                        lyric_src='',
+                        favorite=favorite,
                     )
                     return
                 raise RuntimeError('未在免登录音源中找到可下载的完整纯音频')
@@ -1098,6 +1124,7 @@ def _run_chart_download_task(download_id: str, item: dict[str, Any], playlist_id
                     playlist_ids,
                     raw_lrc=str(candidates[0].get('lyric') or '').strip(),
                     lyric_src=candidates[0].get('source_short') or '',
+                    favorite=favorite,
                 )
                 return
 
@@ -1131,7 +1158,15 @@ def _run_chart_download_task(download_id: str, item: dict[str, Any], playlist_id
             if not chosen or done <= 0:
                 if existing_disk:
                     _reuse_existing_unique_track(
-                        download_id, existing_disk, song_name, singers, album, playlist_ids, raw_lrc='', lyric_src='',
+                        download_id,
+                        existing_disk,
+                        song_name,
+                        singers,
+                        album,
+                        playlist_ids,
+                        raw_lrc='',
+                        lyric_src='',
+                        favorite=favorite,
                     )
                     return
                 raise RuntimeError(f'全部音质候选下载失败: {last_err}')
@@ -1162,6 +1197,7 @@ def _run_chart_download_task(download_id: str, item: dict[str, Any], playlist_id
                 raw_lrc=raw_lrc,
                 lyric_src=lyric_src,
                 existing_disk=existing_disk,
+                favorite=favorite,
             )
             delete_preview_cache(chart_id=chart_id, item_id=item_id, song_name=song_name, singers=singers)
     except Exception as exc:
@@ -1171,7 +1207,7 @@ def _run_chart_download_task(download_id: str, item: dict[str, Any], playlist_id
 
 @router.post('/api/v1/music/charts/download', status_code=202)
 def download_chart_track(body: ChartDownloadRequest):
-    """下载排行榜曲目：立即清理对应试听缓存，后台按最高音质降级下载并保证 /resources/mp3 磁盘音源文件唯一。"""
+    """下载或收藏排行榜曲目：立即清理对应试听缓存；若 skip_if_exists=True 且磁盘已存在则零下载直接更新数据库收藏/歌单指向关系，否则按最高音质降级唯一落盘。"""
     if body.chart_id not in CHART_DEF_MAP:
         raise HTTPException(404, '排行榜不存在')
     item = get_chart_item(body.chart_id, body.item_id)
@@ -1179,19 +1215,34 @@ def download_chart_track(body: ChartDownloadRequest):
         raise HTTPException(404, '排行榜中未找到该曲目')
     song_name = str(item.get('song_name') or '未知曲目')
     singers = str(item.get('singers') or '')
-    # 点击下载瞬间即刻删除该歌曲已缓存的低音质试听文件
+    album = str(item.get('album') or '')
+    # 点击下载/收藏瞬间即刻删除该歌曲已缓存的低音质试听文件
     removed_preview = delete_preview_cache(
         chart_id=body.chart_id,
         item_id=body.item_id,
         song_name=song_name,
         singers=singers,
     )
-    download_id = uuid.uuid4().hex[:16]
     target_playlists = _parse_playlist_ids_param(body.playlist_id, body.playlist_ids)
+    # 添加收藏夹场景：磁盘/曲库已存在时直接同步更新数据库指向关系，不重复下载
+    if body.skip_if_exists:
+        linked = _link_existing_song_without_download(
+            song_name=song_name,
+            singers=singers,
+            album=album,
+            playlist_ids=target_playlists,
+            favorite=body.favorite,
+        )
+        if linked is not None:
+            return JSONResponse(
+                status_code=200,
+                content={**linked, 'removed_preview_files': removed_preview},
+            )
+    download_id = uuid.uuid4().hex[:16]
     DOWNLOADS.update(download_id, status='starting', name=song_name, downloaded=0, total=0, speed=0)
     threading.Thread(
         target=_run_chart_download_task,
-        args=(download_id, dict(item), target_playlists),
+        args=(download_id, dict(item), target_playlists, body.favorite, body.skip_if_exists),
         daemon=True,
     ).start()
     return {'download_id': download_id, 'status': 'starting', 'removed_preview_files': removed_preview}
@@ -1432,6 +1483,62 @@ def _find_existing_song_on_disk(song_name: str, singers: str) -> dict[str, Any] 
     return None
 
 
+def _apply_track_collection_links(cur, track_id: str, playlist_ids: list[int], favorite: bool) -> None:
+    """将曲目关联至目标歌单并按需置为收藏，仅维护数据库指向关系。"""
+    if playlist_ids:
+        _append_track_to_playlists(cur, track_id, playlist_ids)
+    if favorite:
+        cur.execute('UPDATE music_tracks SET favorite=%s WHERE id=%s', (1, track_id))
+
+
+def _link_existing_song_without_download(
+    song_name: str,
+    singers: str,
+    album: str,
+    playlist_ids: list[int],
+    favorite: bool,
+) -> dict[str, Any] | None:
+    """当磁盘/曲库已存在该曲目时，零下载同步更新数据库歌单指向关系与收藏状态并返回结果。"""
+    song_lock = _get_download_song_lock(song_name, singers)
+    with song_lock:
+        existing = _find_existing_song_on_disk(song_name, singers)
+        if not existing:
+            return None
+        target_path: Path = existing['path']
+        rel_path: str = existing['rel_path']
+        with connect() as conn, conn.cursor() as cur:
+            track_id = existing.get('track_id')
+            if not track_id:
+                row = upsert_track_from_file(
+                    cur,
+                    target_path,
+                    rel_path,
+                    source='local',
+                    override_title=song_name,
+                    override_artist=singers,
+                    override_album=album,
+                    preserve_user_meta=True,
+                )
+                track_id = row['id']
+            _apply_track_collection_links(cur, track_id, playlist_ids, favorite)
+            cur.execute('SELECT * FROM music_tracks WHERE id=%s', (track_id,))
+            latest = cur.fetchone() or {}
+            conn.commit()
+        latest_pids = _parse_playlist_ids_param(None, latest.get('playlist_ids_json'))
+        return {
+            'download_id': None,
+            'status': 'done',
+            'already_exists': True,
+            'duplicate': True,
+            'track_id': track_id,
+            'name': rel_path,
+            'ext': existing['ext'],
+            'favorite': bool(latest.get('favorite')),
+            'playlist_ids': latest_pids,
+            'download_url': f'/api/v1/music/library/{track_id}/audio?download=1',
+        }
+
+
 def _reuse_existing_unique_track(
     download_id: str,
     existing: dict[str, Any],
@@ -1441,8 +1548,9 @@ def _reuse_existing_unique_track(
     playlist_ids: list[int],
     raw_lrc: str = '',
     lyric_src: str = '',
+    favorite: bool = False,
 ) -> None:
-    """复用磁盘中已存在的唯一同质/更高品质歌曲，不生成重复文件，仅补齐歌单关联与缺失歌词。"""
+    """复用磁盘中已存在的唯一同质/更高品质歌曲，不生成重复文件，仅补齐收藏/歌单指向关系与缺失歌词。"""
     target_path: Path = existing['path']
     rel_path: str = existing['rel_path']
     if raw_lrc and not target_path.with_suffix('.lrc').is_file():
@@ -1472,13 +1580,13 @@ def _reuse_existing_unique_track(
                 preserve_user_meta=True,
                 replace_track_id=track_id,
             )
-        if playlist_ids:
-            _append_track_to_playlists(cur, track_id, playlist_ids)
+        _apply_track_collection_links(cur, track_id, playlist_ids, favorite)
         conn.commit()
     DOWNLOADS.update(
         download_id,
         status='done',
         duplicate=True,
+        already_exists=True,
         name=rel_path,
         ext=existing['ext'],
         downloaded=existing['size_bytes'],
@@ -1502,6 +1610,7 @@ def _commit_unique_downloaded_file(
     raw_lrc: str,
     lyric_src: str,
     existing_disk: dict[str, Any] | None,
+    favorite: bool = False,
 ) -> None:
     """将已下完的临时音频唯一落盘至 /resources/mp3：若已有低品质旧文件则原地替换并删除旧文件，绝不留多份副本。"""
     root = mp3_dir()
@@ -1513,7 +1622,15 @@ def _commit_unique_downloaded_file(
     if existing_disk and not _is_higher_quality(ext, done_bytes, existing_disk['ext'], existing_disk['size_bytes']):
         part_path.unlink(missing_ok=True)
         _reuse_existing_unique_track(
-            download_id, existing_disk, song_name, singers, album, playlist_ids, raw_lrc=raw_lrc, lyric_src=lyric_src,
+            download_id,
+            existing_disk,
+            song_name,
+            singers,
+            album,
+            playlist_ids,
+            raw_lrc=raw_lrc,
+            lyric_src=lyric_src,
+            favorite=favorite,
         )
         return
 
@@ -1553,8 +1670,7 @@ def _commit_unique_downloaded_file(
             replace_track_id=old_track_id,
         )
         track_id = row['id']
-        if playlist_ids:
-            _append_track_to_playlists(cur, track_id, playlist_ids)
+        _apply_track_collection_links(cur, track_id, playlist_ids, favorite)
         conn.commit()
 
     DOWNLOADS.update(
@@ -1572,7 +1688,13 @@ def _commit_unique_downloaded_file(
     )
 
 
-def _run_download_task(download_id: str, token: str, playlist_ids: list[int]) -> None:
+def _run_download_task(
+    download_id: str,
+    token: str,
+    playlist_ids: list[int],
+    favorite: bool = False,
+    skip_if_exists: bool = False,
+) -> None:
     """后台分块下载纯音频至 source/music/tmp/*.part，校验后唯一落盘 /resources/mp3 并入库歌曲总表。"""
     entry = REGISTRY.get(token)
     if not entry:
@@ -1606,7 +1728,7 @@ def _run_download_task(download_id: str, token: str, playlist_ids: list[int]) ->
         with song_lock:
             existing_disk = _find_existing_song_on_disk(song_name, singers)
             est_size = int(getattr(song, 'file_size_bytes', 0) or 0)
-            if existing_disk and not _is_higher_quality(ext, est_size, existing_disk['ext'], existing_disk['size_bytes']):
+            if existing_disk and (skip_if_exists or not _is_higher_quality(ext, est_size, existing_disk['ext'], existing_disk['size_bytes'])):
                 raw_lrc = str(getattr(song, 'lyric', '') or '').strip()
                 _reuse_existing_unique_track(
                     download_id,
@@ -1617,6 +1739,7 @@ def _run_download_task(download_id: str, token: str, playlist_ids: list[int]) ->
                     playlist_ids,
                     raw_lrc=raw_lrc,
                     lyric_src=source_short if raw_lrc else '',
+                    favorite=favorite,
                 )
                 return
 
@@ -1672,6 +1795,7 @@ def _run_download_task(download_id: str, token: str, playlist_ids: list[int]) ->
                 raw_lrc=raw_lrc,
                 lyric_src=lyric_src,
                 existing_disk=existing_disk,
+                favorite=favorite,
             )
             delete_preview_cache(song_name=song_name, singers=singers)
     except Exception as exc:
@@ -1681,20 +1805,34 @@ def _run_download_task(download_id: str, token: str, playlist_ids: list[int]) ->
 
 @router.post('/api/v1/music/downloads', status_code=202)
 def start_online_download(body: DownloadRequest):
-    """提交在线曲目分块下载任务：立即清理对应试听缓存，持久化至 /resources/mp3 且保持磁盘音源文件唯一。"""
+    """提交在线曲目分块下载或收藏任务：立即清理试听缓存；若 skip_if_exists=True 且磁盘已存在则零下载直接更新数据库收藏/歌单指向关系。"""
     entry = REGISTRY.get(body.token)
     if not entry:
         raise HTTPException(404, '曲目已过期，请重新搜索')
     song = entry['song_info']
     song_name = str(getattr(song, 'song_name', '') or '未知曲目')
     singers = str(getattr(song, 'singers', '') or '')
+    album = str(getattr(song, 'album', '') or '')
     removed_preview = delete_preview_cache(song_name=song_name, singers=singers)
-    download_id = uuid.uuid4().hex[:16]
     target_playlists = _parse_playlist_ids_param(body.playlist_id, body.playlist_ids)
+    if body.skip_if_exists:
+        linked = _link_existing_song_without_download(
+            song_name=song_name,
+            singers=singers,
+            album=album,
+            playlist_ids=target_playlists,
+            favorite=body.favorite,
+        )
+        if linked is not None:
+            return JSONResponse(
+                status_code=200,
+                content={**linked, 'removed_preview_files': removed_preview},
+            )
+    download_id = uuid.uuid4().hex[:16]
     DOWNLOADS.update(download_id, status='starting', name=song_name, downloaded=0, total=0, speed=0)
     threading.Thread(
         target=_run_download_task,
-        args=(download_id, body.token, target_playlists),
+        args=(download_id, body.token, target_playlists, body.favorite, body.skip_if_exists),
         daemon=True,
     ).start()
     return {'download_id': download_id, 'status': 'starting', 'removed_preview_files': removed_preview}

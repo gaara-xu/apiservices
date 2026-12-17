@@ -22,7 +22,7 @@
       <nav class="nav-group">
         <div class="nav-title">音乐空间</div>
         <button type="button" class="nav-item active" data-view="online">
-          <span>在线搜索</span><span class="nav-badge" id="onlineCountBadge">46源</span>
+          <span>首页</span><span class="nav-badge" id="onlineCountBadge">4榜</span>
         </button>
         <button type="button" class="nav-item" data-view="library">
           <span>110 本地曲库</span><span class="nav-badge" id="libraryCountBadge">0</span>
@@ -53,8 +53,8 @@
       <header class="topbar">
         <button type="button" class="icon-btn mobile-only" id="openSidebarBtn" aria-label="展开导航">☰</button>
         <div class="view-heading">
-          <h1 id="viewTitle">在线搜索</h1>
-          <span class="view-hint" id="viewSubtitle">46 个免登录纯音频源 · 国内直连跳过代理</span>
+          <h1 id="viewTitle">首页</h1>
+          <span class="view-hint" id="viewSubtitle">热门排行榜 · 46 个免登录纯音频源 · 国内直连跳过代理</span>
         </div>
 
         <form class="search-box" id="searchForm" autocomplete="off">
@@ -64,8 +64,9 @@
         </form>
       </header>
 
-      <!-- 在线搜索专属工具条 -->
+      <!-- 首页排行榜与在线搜索工具条 -->
       <section class="toolbar" id="onlineToolbar">
+        <button type="button" class="pill-btn" id="backToChartsBtn" hidden>← 返回榜单</button>
         <div class="segmented" role="tablist" aria-label="搜索模式">
           <button type="button" class="seg-btn active" data-search-mode="song">搜歌名</button>
           <button type="button" class="seg-btn" data-search-mode="lyric">按歌词找歌</button>
@@ -73,6 +74,7 @@
         <button type="button" class="pill-btn" id="openSourcePickerBtn">
           选择音乐源 <strong id="selectedSourceCount">4</strong>/<span id="totalSourceCount">46</span>
         </button>
+        <button type="button" class="pill-btn" id="refreshChartsBtn" title="立即刷新四个排行榜缓存">刷新榜单</button>
         <div class="quick-sources" id="quickSources"></div>
         <span class="status-text" id="onlineStatus"></span>
       </section>
@@ -116,8 +118,17 @@
         <div class="candidates-list" id="lyricCandidatesList"></div>
       </section>
 
-      <!-- 曲目列表 / 拖放主区域 -->
+      <!-- 曲目列表 / 首页四榜 / 拖放主区域 -->
       <section class="content-scroll" id="contentScroll">
+        <!-- 首页默认四大排行榜模块（酷我热歌/飙升 + 网易云热歌/飙升） -->
+        <div class="charts-section" id="chartsSection">
+          <div class="charts-meta-bar">
+            <span class="charts-hint">点击试听自动下载低音质至临时目录缓存播放；点击下载默认按最高音质自动顺序降级存至 110 曲库</span>
+            <span class="charts-updated" id="chartsUpdatedAt">缓存加载中…</span>
+          </div>
+          <div class="charts-grid" id="chartsGrid"></div>
+        </div>
+
         <div class="dropzone" id="localDropzone" hidden>
           <div class="dropzone-title">将本机音频（MP3/FLAC/WAV/M4A）与同名 .lrc 歌词拖放到这里</div>
           <div class="dropzone-sub">仅在当前浏览器内存临时播放，不上传服务器；也可随时对单首点击“存至 110”持久化入库</div>

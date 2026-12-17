@@ -19,6 +19,9 @@ const state = {
   searchMode: 'song',            // song | lyric
   sourcesMeta: { groups: [], sources: [], max_per_search: 10, default_sources: [] },
   selectedSources: [],
+  charts: [],
+  chartsUpdatedAt: '',
+  onlineSearchActive: false,
   onlineTracks: [],
   lyricCandidates: [],
   libraryTracks: [],
@@ -183,6 +186,23 @@ function toPlayableTrack(kind, item) {
       raw: item,
     };
   }
+  if (kind === 'chart') {
+    return {
+      key: `chart:${item.chart_id}:${item.item_id}`,
+      kind: 'chart',
+      chart_id: item.chart_id,
+      item_id: item.item_id,
+      title: item.song_name,
+      artist: item.singers || '未知艺人',
+      album: item.album || '',
+      source: `${item.platform_label || '榜单'}·低音质试听`,
+      ext: 'mp3',
+      lossless: false,
+      audioUrl: item.preview_url,
+      lyricUrl: item.lyric_url,
+      raw: item,
+    };
+  }
   if (kind === 'library') {
     return {
       key: `library:${item.id}`,
@@ -297,10 +317,13 @@ async function loadAndPlayTrack(track, seekSec = null) {
 
   $('#stageAddPlaylistBtn').hidden = track.kind !== 'library';
   $('#stageEditInfoBtn').hidden = track.kind !== 'library';
-  $('#stageDownloadBtn').hidden = track.kind !== 'online';
+  $('#stageDownloadBtn').hidden = track.kind !== 'online' && track.kind !== 'chart';
   $('#stageFetchLyricBtn').hidden = track.kind !== 'library';
   $('#stageEditLyricBtn').hidden = track.kind !== 'library';
 
+  if (track.kind === 'chart') {
+    showToast(`正在准备低音质试听：${track.title}`);
+  }
   highlightPlayingRow();
   renderQueueDrawer();
   updateMediaSession(track);
@@ -447,9 +470,136 @@ function updateMediaSession(track) {
  */
 function highlightPlayingRow() {
   const key = state.currentTrack?.key || '';
-  document.querySelectorAll('#trackList .track-row').forEach((row) => {
+  document.querySelectorAll('#trackList .track-row, #chartsGrid .chart-item').forEach((row) => {
     row.classList.toggle('playing', !!key && row.dataset.key === key);
   });
+}
+
+/* =========================================================================
+ * 首页四大排行榜模块（酷我热歌/飙升 + 网易云热歌/飙升）
+ * ========================================================================= */
+
+/**
+ * 加载后端缓存的四个排行榜列表并在首页渲染。
+ */
+async function loadCharts() {
+  try {
+    const data = await apiFetch('/charts');
+    state.charts = data.charts || [];
+    state.chartsUpdatedAt = data.updated_at || '';
+    const count = state.charts.filter((c) => (c.items || []).length > 0).length;
+    $('#onlineCountBadge').textContent = `${count || 4}榜`;
+    if (state.view === 'online' && !state.onlineSearchActive) {
+      renderChartsGrid();
+    }
+  } catch (err) {
+    showToast('读取排行榜失败：' + err.message);
+  }
+}
+
+/**
+ * 手动调用定时刷新接口立即更新四个排行榜缓存（失败自动沿用旧缓存）。
+ */
+async function refreshChartsManual() {
+  const btn = $('#refreshChartsBtn');
+  btn.disabled = true;
+  btn.textContent = '刷新中…';
+  try {
+    const res = await apiFetch('/charts/refresh');
+    state.charts = res.charts || [];
+    state.chartsUpdatedAt = res.updated_at || '';
+    renderChartsGrid();
+    const okNum = (res.refreshed || []).length;
+    const keptNum = (res.kept_previous || []).length;
+    showToast(keptNum ? `榜单刷新：更新 ${okNum} 个，保留旧缓存 ${keptNum} 个` : `全部 ${okNum} 个排行榜已更新`);
+  } catch (err) {
+    showToast('刷新榜单失败：' + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '刷新榜单';
+  }
+}
+
+/**
+ * 渲染首页四个排行榜卡片与 20 首试听/下载列表。
+ */
+function renderChartsGrid() {
+  const grid = $('#chartsGrid');
+  if (!grid) return;
+  $('#chartsUpdatedAt').textContent = state.chartsUpdatedAt
+    ? `缓存更新时间：${state.chartsUpdatedAt.replace('T', ' ').slice(0, 19)}`
+    : '等待初始化缓存';
+  grid.innerHTML = '';
+  if (!state.charts.length) {
+    grid.innerHTML = '<div style="padding:20px;color:var(--muted);font-size:13px">暂无榜单缓存，可点击上方“刷新榜单”。</div>';
+    return;
+  }
+  state.charts.forEach((chart) => {
+    const card = document.createElement('article');
+    card.className = 'chart-card';
+    const items = chart.items || [];
+    const playableList = items.map((it) => toPlayableTrack('chart', { ...it, chart_id: chart.id, platform_label: chart.platform_label }));
+
+    card.innerHTML = `
+      <div class="chart-card-head">
+        <div class="chart-card-title">
+          <h2>${esc(chart.name)}</h2>
+          <span class="tag">${esc(chart.platform_label || '')}</span>
+          <span class="nav-badge">${items.length} 首</span>
+        </div>
+        <button type="button" class="mini-btn chart-play-all">播放本榜</button>
+      </div>
+      <ol class="chart-list"></ol>
+    `;
+    card.querySelector('.chart-play-all').onclick = () => {
+      if (!playableList.length) return showToast('该榜单暂无曲目');
+      playFromList(playableList, 0);
+    };
+
+    const ol = card.querySelector('.chart-list');
+    items.forEach((item, idx) => {
+      const p = playableList[idx];
+      const li = document.createElement('li');
+      li.className = 'chart-item' + (state.currentTrack?.key === p.key ? ' playing' : '');
+      li.dataset.key = p.key;
+      const subParts = [item.singers || '未知艺人', item.duration || ''].filter(Boolean).join(' · ');
+      li.innerHTML = `
+        <span class="chart-rank ${item.rank <= 3 ? 'top' : ''}">${item.rank}</span>
+        <div class="chart-song">
+          <div class="chart-song-name" title="${esc(item.song_name)}">${esc(item.song_name)}</div>
+          <div class="chart-song-sub" title="${esc(subParts)}">${esc(subParts)}</div>
+        </div>
+        <div class="chart-actions">
+          <button type="button" class="act-btn primary c-play" title="下载低音质至临时目录试听">试听</button>
+          <button type="button" class="act-btn c-dl" title="默认最高音质自动顺序下载至 110 曲库">下载</button>
+        </div>
+      `;
+      li.ondblclick = () => playFromList(playableList, idx);
+      li.querySelector('.c-play').onclick = (e) => { e.stopPropagation(); playFromList(playableList, idx); };
+      li.querySelector('.c-dl').onclick = (e) => {
+        e.stopPropagation();
+        startChartDownload(chart.id, item.item_id, `${item.song_name} - ${item.singers}`);
+      };
+      ol.appendChild(li);
+    });
+    grid.appendChild(card);
+  });
+}
+
+/**
+ * 提交排行榜歌曲下载：不弹出品质提示，后台默认最高音质自动顺序降级存至 110 /mp3。
+ */
+async function startChartDownload(chartId, itemId, songLabel) {
+  try {
+    const res = await apiFetch('/charts/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chart_id: chartId, item_id: itemId }),
+    });
+    watchDownloadTask(res.download_id, songLabel);
+  } catch (err) {
+    showToast('启动下载失败：' + err.message);
+  }
 }
 
 /* =========================================================================
@@ -645,7 +795,7 @@ function runOnlineSearch(overrideKeyword = null, overrideMode = null) {
 function renderLyricCandidates() {
   const bar = $('#lyricCandidatesBar');
   const list = $('#lyricCandidatesList');
-  if (state.view !== 'online' || !state.lyricCandidates.length) {
+  if (state.view !== 'online' || !state.onlineSearchActive || !state.lyricCandidates.length) {
     bar.hidden = true;
     list.innerHTML = '';
     return;
@@ -664,6 +814,7 @@ function renderLyricCandidates() {
     card.onclick = () => {
       list.querySelectorAll('.cand-card').forEach((c) => c.classList.remove('active'));
       card.classList.add('active');
+      state.onlineSearchActive = true;
       const query = `${cand.song_name} ${(cand.singers || '').split(',')[0]}`.trim();
       runOnlineSearch(query, 'song');
     };
@@ -672,8 +823,58 @@ function renderLyricCandidates() {
 }
 
 /* =========================================================================
- * 在线下载到 110 /mp3（含 SSE 进度与自动同存 .lrc）
+ * 在线下载到 110 /mp3（默认最高音质自动顺序降级，含 SSE 进度与自动同存 .lrc）
  * ========================================================================= */
+
+/**
+ * 订阅后台下载任务 SSE 进度并展示在右侧下载抽屉。
+ */
+function watchDownloadTask(downloadId, songLabel) {
+  state.dlCount += 1;
+  $('#dlCount').textContent = String(state.dlCount);
+  const li = document.createElement('li');
+  li.className = 'drawer-item';
+  li.innerHTML = `
+    <div class="drawer-row"><span class="drawer-name">${esc(songLabel)}</span><span class="drawer-sub dl-state">准备中…</span></div>
+    <div class="dl-bar"><i></i></div>
+    <div class="drawer-row"><span class="drawer-sub dl-bytes">0 MB</span><span class="drawer-sub dl-speed"></span></div>
+  `;
+  $('#dlList').prepend(li);
+  showToast(`开始按最高音质下载至 110：${songLabel}`);
+
+  const es = new EventSource(`${API}/downloads/${downloadId}/progress`);
+  es.addEventListener('progress', (ev) => {
+    const d = JSON.parse(ev.data);
+    const bar = li.querySelector('.dl-bar i');
+    const st = li.querySelector('.dl-state');
+    const by = li.querySelector('.dl-bytes');
+    const sp = li.querySelector('.dl-speed');
+    if (d.status === 'error') {
+      st.textContent = '失败';
+      sp.textContent = (d.message || '').slice(0, 32);
+      es.close();
+      showToast('下载失败：' + (d.message || '未知错误'));
+      return;
+    }
+    const total = d.total || 0;
+    const done = d.downloaded || 0;
+    const pct = total ? Math.min(100, (done / total) * 100) : 12;
+    bar.style.width = `${pct}%`;
+    by.textContent = fmtBytes(done) + (total ? ` / ${fmtBytes(total)}` : '');
+    sp.textContent = d.speed ? `${fmtBytes(d.speed)}/s` : '';
+    if (d.status === 'downloading') st.textContent = '下载中';
+    if (d.status === 'done') {
+      bar.style.width = '100%';
+      st.textContent = d.ext ? `已存(${d.ext.toUpperCase()})` : '已存入 /mp3';
+      sp.innerHTML = `<a href="${esc(d.download_url)}" download>存到本机</a>`;
+      es.close();
+      showToast(`已保存至 110 曲库：${d.name || songLabel}`);
+      refreshLibrary(state.view === 'library' ? $('#searchInput').value : '');
+      loadPlaylists();
+    }
+  });
+  es.onerror = () => es.close();
+}
 
 /**
  * 启动在线歌曲后台分块下载至 110 /mp3 并订阅实时进度。
@@ -685,50 +886,7 @@ async function startOnlineDownload(token, songLabel, playlistId = null) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token, playlist_id: playlistId }),
     });
-    state.dlCount += 1;
-    $('#dlCount').textContent = String(state.dlCount);
-    const li = document.createElement('li');
-    li.className = 'drawer-item';
-    li.innerHTML = `
-      <div class="drawer-row"><span class="drawer-name">${esc(songLabel)}</span><span class="drawer-sub dl-state">准备中…</span></div>
-      <div class="dl-bar"><i></i></div>
-      <div class="drawer-row"><span class="drawer-sub dl-bytes">0 MB</span><span class="drawer-sub dl-speed"></span></div>
-    `;
-    $('#dlList').prepend(li);
-    showToast(`开始下载至 110：${songLabel}`);
-
-    const es = new EventSource(`${API}/downloads/${res.download_id}/progress`);
-    es.addEventListener('progress', (ev) => {
-      const d = JSON.parse(ev.data);
-      const bar = li.querySelector('.dl-bar i');
-      const st = li.querySelector('.dl-state');
-      const by = li.querySelector('.dl-bytes');
-      const sp = li.querySelector('.dl-speed');
-      if (d.status === 'error') {
-        st.textContent = '失败';
-        sp.textContent = (d.message || '').slice(0, 32);
-        es.close();
-        showToast('下载失败：' + (d.message || '未知错误'));
-        return;
-      }
-      const total = d.total || 0;
-      const done = d.downloaded || 0;
-      const pct = total ? Math.min(100, (done / total) * 100) : 12;
-      bar.style.width = `${pct}%`;
-      by.textContent = fmtBytes(done) + (total ? ` / ${fmtBytes(total)}` : '');
-      sp.textContent = d.speed ? `${fmtBytes(d.speed)}/s` : '';
-      if (d.status === 'downloading') st.textContent = '下载中';
-      if (d.status === 'done') {
-        bar.style.width = '100%';
-        st.textContent = '已存入 /mp3';
-        sp.innerHTML = `<a href="${esc(d.download_url)}" download>存到本机</a>`;
-        es.close();
-        showToast(`已保存至 110 曲库：${d.name || songLabel}`);
-        refreshLibrary(state.view === 'library' ? $('#searchInput').value : '');
-        loadPlaylists();
-      }
-    });
-    es.onerror = () => es.close();
+    watchDownloadTask(res.download_id, songLabel);
   } catch (err) {
     showToast('启动下载失败：' + err.message);
   }
@@ -1219,10 +1377,11 @@ function switchView(view, playlistId = null) {
   $('#localDropzone').hidden = view !== 'local';
 
   if (view === 'online') {
-    $('#viewTitle').textContent = '在线搜索';
-    $('#viewSubtitle').textContent = '免登录纯音频源 · 国内源直连跳过代理 · 严禁 MV';
+    $('#viewTitle').textContent = state.onlineSearchActive ? '首页 · 在线搜索' : '首页';
+    $('#viewSubtitle').textContent = '酷我 & 网易云热门榜单 · 46 免登录纯音频源 · 国内直连跳过代理';
     $('#searchInput').placeholder = state.searchMode === 'lyric' ? '输入记得的一句歌词，反查歌名并自动搜播…' : '输入歌名或歌手，多源流式搜索…';
     $('#searchSubmitBtn').textContent = '搜索';
+    $('#backToChartsBtn').hidden = !state.onlineSearchActive;
   } else if (view === 'library') {
     $('#viewTitle').textContent = '110 本地曲库';
     $('#viewSubtitle').textContent = '目录 /mp3 平铺只存歌曲与歌词 · 支持歌名/歌词/错字/拼音模糊搜索';
@@ -1251,7 +1410,18 @@ function renderCurrentViewList() {
   const ul = $('#trackList');
   const head = $('#trackHead');
   const empty = $('#emptyState');
+  const chartsBox = $('#chartsSection');
   ul.innerHTML = '';
+
+  const showCharts = state.view === 'online' && !state.onlineSearchActive;
+  if (chartsBox) chartsBox.hidden = !showCharts;
+  $('#backToChartsBtn').hidden = !(state.view === 'online' && state.onlineSearchActive);
+  if (showCharts) {
+    head.hidden = true;
+    empty.hidden = true;
+    renderChartsGrid();
+    return;
+  }
 
   let items = [];
   let kind = state.view;
@@ -1501,11 +1671,38 @@ function initEvents() {
   // 搜索提交与本地实时防抖过滤
   $('#searchForm').addEventListener('submit', (e) => {
     e.preventDefault();
-    if (state.view === 'online') runOnlineSearch();
+    if (state.view === 'online') {
+      const kw = $('#searchInput').value.trim();
+      if (!kw) {
+        state.onlineSearchActive = false;
+        $('#viewTitle').textContent = '首页';
+        renderLyricCandidates();
+        renderCurrentViewList();
+        return;
+      }
+      state.onlineSearchActive = true;
+      $('#viewTitle').textContent = '首页 · 在线搜索';
+      $('#backToChartsBtn').hidden = false;
+      renderCurrentViewList();
+      runOnlineSearch();
+    }
     else if (state.view === 'library') refreshLibrary($('#searchInput').value);
     else if (state.view === 'local') renderCurrentViewList();
     else if (state.view === 'playlist' && state.activePlaylistId) loadPlaylistTracks(state.activePlaylistId, $('#searchInput').value);
   });
+  $('#backToChartsBtn').onclick = () => {
+    if (state.searchES) { state.searchES.close(); state.searchES = null; $('#searchSubmitBtn').disabled = false; }
+    state.onlineSearchActive = false;
+    state.onlineTracks = [];
+    state.lyricCandidates = [];
+    $('#searchInput').value = '';
+    $('#clearSearchBtn').hidden = true;
+    $('#onlineStatus').textContent = '';
+    $('#viewTitle').textContent = '首页';
+    renderLyricCandidates();
+    renderCurrentViewList();
+  };
+  $('#refreshChartsBtn').onclick = refreshChartsManual;
   $('#searchInput').addEventListener('input', () => {
     const val = $('#searchInput').value;
     $('#clearSearchBtn').hidden = !val;
@@ -1522,7 +1719,8 @@ function initEvents() {
   $('#clearSearchBtn').onclick = () => {
     $('#searchInput').value = '';
     $('#clearSearchBtn').hidden = true;
-    if (state.view === 'library') refreshLibrary('');
+    if (state.view === 'online') $('#backToChartsBtn').click();
+    else if (state.view === 'library') refreshLibrary('');
     else if (state.view === 'local') renderCurrentViewList();
     else if (state.view === 'playlist' && state.activePlaylistId) loadPlaylistTracks(state.activePlaylistId, '');
   };
@@ -1758,7 +1956,11 @@ function initEvents() {
     if (state.currentTrack?.kind === 'library') openTrackInfoDialog(state.currentTrack.raw);
   };
   $('#stageDownloadBtn').onclick = () => {
-    if (state.currentTrack?.kind === 'online') startOnlineDownload(state.currentTrack.token, `${state.currentTrack.title} - ${state.currentTrack.artist}`);
+    if (state.currentTrack?.kind === 'online') {
+      startOnlineDownload(state.currentTrack.token, `${state.currentTrack.title} - ${state.currentTrack.artist}`);
+    } else if (state.currentTrack?.kind === 'chart') {
+      startChartDownload(state.currentTrack.chart_id, state.currentTrack.item_id, `${state.currentTrack.title} - ${state.currentTrack.artist}`);
+    }
   };
   $('#stageFetchLyricBtn').onclick = () => {
     if (state.currentTrack?.kind === 'library') fetchLyricForLocalTrack(state.currentTrack.raw);
@@ -1849,8 +2051,9 @@ async function bootstrap() {
   renderPlayMode();
   setVolume(Number.isFinite(state.volume) ? state.volume : 0.8);
   initEvents();
-  await Promise.all([loadSourcesMeta(), refreshLibrary(''), loadPlaylists()]);
+  await Promise.all([loadSourcesMeta(), loadCharts(), refreshLibrary(''), loadPlaylists()]);
   renderQueueDrawer();
+  renderCurrentViewList();
 }
 
 bootstrap();

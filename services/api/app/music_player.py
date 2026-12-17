@@ -25,6 +25,18 @@ import httpx
 from pydantic import BaseModel, Field
 
 from .db import connect
+from .music_charts import (
+    CHART_DEF_MAP,
+    DEFAULT_CHART_LIMIT,
+    cleanup_music_tmp_files,
+    ensure_preview_audio,
+    fetch_chart_track_lyric,
+    get_chart_item,
+    load_charts_cache,
+    refresh_charts_cache,
+    resolve_best_quality_candidates,
+    _stream_download_to_part,
+)
 from .music_fuzzy import (
     build_track_index_fields,
     fuzzy_search_tracks,
@@ -904,6 +916,14 @@ class DownloadRequest(BaseModel):
     playlist_ids: list[int] | None = None
 
 
+class ChartDownloadRequest(BaseModel):
+    """排行榜曲目下载请求：无需选择品质，后台按最高音质自动顺序降级下载。"""
+    chart_id: str = Field(min_length=2, max_length=64)
+    item_id: str = Field(min_length=4, max_length=64)
+    playlist_id: int | None = None
+    playlist_ids: list[int] | None = None
+
+
 class TrackMetadataUpdate(BaseModel):
     """更新歌曲总表中的元数据、喜欢状态、标签、备注及所属多歌单列表。"""
     title: str | None = Field(default=None, min_length=1, max_length=250)
@@ -972,6 +992,177 @@ def list_sources():
         'max_per_search': MAX_SOURCES_PER_SEARCH,
         'default_sources': DEFAULT_SOURCE_IDS,
     }
+
+
+# ---------------------------------------------------------------------------
+# 首页排行榜（酷我热歌/飙升 + 网易云热歌/飙升）：缓存读取、定时刷新、低音质临时试听、最高品质下载与临时清理
+# ---------------------------------------------------------------------------
+@router.get('/api/v1/music/charts')
+def get_music_charts():
+    """返回首页四个默认排行榜缓存（酷我热歌榜、酷我飙升榜、网易云热歌榜、网易云飙升榜，各 20 首）。"""
+    return load_charts_cache()
+
+
+@router.get('/api/v1/music/charts/refresh')
+def refresh_music_charts(limit: int = Query(DEFAULT_CHART_LIMIT, ge=1, le=50)):
+    """供定时任务调用的排行榜刷新接口：直连抓取最新榜单并更新缓存，单榜失败时自动保留旧缓存。"""
+    res = refresh_charts_cache(limit=limit)
+    if not res['refreshed'] and res['total_tracks'] == 0:
+        raise HTTPException(502, '全部排行榜刷新失败且无可用旧缓存')
+    return res
+
+
+@router.get('/api/v1/music/charts/{chart_id}/tracks/{item_id}/preview')
+async def preview_chart_track(chart_id: str, item_id: str):
+    """试听排行榜曲目：在 source/music/tmp/preview 缓存低音质纯音频并支持 Range 拖动播放。"""
+    if chart_id not in CHART_DEF_MAP:
+        raise HTTPException(404, '排行榜不存在')
+    item = get_chart_item(chart_id, item_id)
+    if not item:
+        raise HTTPException(404, '排行榜中未找到该曲目')
+    try:
+        audio_path = await asyncio.to_thread(ensure_preview_audio, chart_id, item)
+    except Exception as exc:
+        raise HTTPException(502, str(exc)[:240]) from None
+    ext = audio_path.suffix.lstrip('.').lower()
+    if not is_allowed_audio_ext(ext):
+        raise HTTPException(415, '禁止播放非纯音频文件')
+    media = EXT_TO_MIME.get(ext, 'audio/mpeg')
+    return FileResponse(audio_path, media_type=media, headers={'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache'})
+
+
+@router.get('/api/v1/music/charts/{chart_id}/tracks/{item_id}/lyric')
+async def get_chart_track_lyric(chart_id: str, item_id: str):
+    """获取排行榜曲目的 LRC 同步歌词（自动缓存于试听临时目录）。"""
+    if chart_id not in CHART_DEF_MAP:
+        raise HTTPException(404, '排行榜不存在')
+    item = get_chart_item(chart_id, item_id)
+    if not item:
+        raise HTTPException(404, '排行榜中未找到该曲目')
+    lyric = await fetch_chart_track_lyric(chart_id, item)
+    return {'lyric': lyric}
+
+
+def _run_chart_download_task(download_id: str, item: dict[str, Any], playlist_ids: list[int]) -> None:
+    """后台自动按最高品质顺序降级（无损 FLAC -> 320k MP3 -> 标准音质）下载排行榜曲目至 /resources/mp3 并入库。"""
+    song_name = str(item.get('song_name') or '未知曲目').strip()
+    singers = str(item.get('singers') or '').strip()
+    album = str(item.get('album') or '').strip()
+    part_dir = tmp_dir()
+    part_dir.mkdir(parents=True, exist_ok=True)
+    part_path = part_dir / f'{download_id}.part'
+    try:
+        DOWNLOADS.update(download_id, status='downloading', name=f'{song_name}（匹配最高音质中）', downloaded=0, total=0, speed=0)
+        candidates = resolve_best_quality_candidates(item)
+        if not candidates:
+            raise RuntimeError('未在免登录音源中找到可下载的完整纯音频')
+
+        chosen: dict[str, Any] | None = None
+        done = 0
+        last_err: Exception | None = None
+        for cand in candidates[:6]:
+            ext = cand['ext']
+            source_short = cand.get('source_short') or item.get('platform') or 'online'
+            fname = _choose_download_filename(song_name, singers, ext, source_short)
+            DOWNLOADS.update(
+                download_id,
+                status='downloading',
+                name=fname,
+                total=int(cand.get('size_bytes') or 0),
+                downloaded=0,
+                speed=0,
+            )
+            try:
+                done = _stream_download_to_part(
+                    cand,
+                    part_path,
+                    on_progress=lambda d, t, sp: DOWNLOADS.update(download_id, downloaded=d, total=t, speed=sp),
+                )
+                chosen = cand
+                break
+            except Exception as exc:
+                part_path.unlink(missing_ok=True)
+                last_err = exc
+                continue
+
+        if not chosen or done <= 0:
+            raise RuntimeError(f'全部音质候选下载失败: {last_err}')
+
+        ext = chosen['ext']
+        source_short = chosen.get('source_short') or item.get('platform') or 'online'
+        fname = _choose_download_filename(song_name, singers, ext, source_short)
+        target_path = mp3_dir() / fname
+        _move_part_to_target(part_path, target_path)
+
+        raw_lrc = str(chosen.get('lyric') or '').strip()
+        lyric_src = source_short if raw_lrc else ''
+        if not raw_lrc:
+            try:
+                fetched_lrc, fetched_provider = asyncio.run(online_fetch_lyric(song_name, singers))
+                raw_lrc = fetched_lrc
+                if raw_lrc:
+                    lyric_src = fetched_provider or 'online'
+            except Exception:
+                raw_lrc = ''
+        if raw_lrc:
+            _atomic_write_bytes(target_path.with_suffix('.lrc'), raw_lrc.encode('utf-8'), tmp_dir())
+
+        with connect() as conn, conn.cursor() as cur:
+            row = upsert_track_from_file(
+                cur,
+                target_path,
+                fname,
+                source=source_short,
+                override_title=song_name,
+                override_artist=singers,
+                override_album=album,
+                override_lyric_source=lyric_src or None,
+            )
+            track_id = row['id']
+            if playlist_ids:
+                _append_track_to_playlists(cur, track_id, playlist_ids)
+            conn.commit()
+
+        DOWNLOADS.update(
+            download_id,
+            status='done',
+            name=fname,
+            ext=ext,
+            downloaded=done,
+            total=done,
+            speed=0,
+            track_id=track_id,
+            download_url=f'/api/v1/music/library/{track_id}/audio?download=1',
+        )
+    except Exception as exc:
+        part_path.unlink(missing_ok=True)
+        DOWNLOADS.update(download_id, status='error', message=str(exc)[:240])
+
+
+@router.post('/api/v1/music/charts/download', status_code=202)
+def download_chart_track(body: ChartDownloadRequest):
+    """下载排行榜曲目：无需选择品质，后台自动按最高音质顺序降级并持久化存入 /resources/mp3 与歌曲总表。"""
+    if body.chart_id not in CHART_DEF_MAP:
+        raise HTTPException(404, '排行榜不存在')
+    item = get_chart_item(body.chart_id, body.item_id)
+    if not item:
+        raise HTTPException(404, '排行榜中未找到该曲目')
+    download_id = uuid.uuid4().hex[:16]
+    song_name = str(item.get('song_name') or '未知曲目')
+    target_playlists = _parse_playlist_ids_param(body.playlist_id, body.playlist_ids)
+    DOWNLOADS.update(download_id, status='starting', name=song_name, downloaded=0, total=0, speed=0)
+    threading.Thread(
+        target=_run_chart_download_task,
+        args=(download_id, dict(item), target_playlists),
+        daemon=True,
+    ).start()
+    return {'download_id': download_id, 'status': 'starting'}
+
+
+@router.get('/api/v1/music/tmp/cleanup')
+def cleanup_tmp_files(max_age_hours: float = Query(0.0, ge=0.0, le=720.0)):
+    """供定时任务调用的临时文件清理接口：删除试听低音质缓存及过期孤儿 .part 文件，绝不影响 /resources/mp3。"""
+    return cleanup_music_tmp_files(max_age_hours=max_age_hours)
 
 
 @router.get('/api/v1/music/lyric-lookup')

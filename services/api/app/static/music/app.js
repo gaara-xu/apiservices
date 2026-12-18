@@ -57,6 +57,7 @@ const state = {
   pickingPlaylistIds: new Set(),
   reopenCollectAfterCreate: false,
   ctxRowEl: null,
+  selectedKey: null,
   editingTrackInfo: null,
   editingTrackFavorite: false,
   editingTrackPlaylistIds: new Set(),
@@ -100,7 +101,7 @@ async function apiFetch(path, options = {}) {
 }
 
 /**
- * 使用项目自定义深色 dialog 弹窗确认操作，绝不调用原生 confirm。
+ * 使用项目自定义深色 dialog 弹窗确认操作（支持回车 Enter 直接确认、Esc 取消，绝不调用原生 confirm）。
  */
 function confirmDialog(title, text) {
   const dlg = $('#confirmDialog');
@@ -108,10 +109,25 @@ function confirmDialog(title, text) {
   $('#confirmTitle').textContent = title;
   $('#confirmText').textContent = text;
   return new Promise((resolve) => {
+    let settled = false;
+    const onKeyDown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(true);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(false);
+      }
+    };
     const finish = (ok) => {
-      dlg.close();
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKeyDown, true);
       dlg.oncancel = null;
       dlg.onclick = null;
+      if (dlg.open) dlg.close();
       resolve(ok);
     };
     $('#confirmCancelBtn').onclick = () => finish(false);
@@ -123,8 +139,9 @@ function confirmDialog(title, text) {
         if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) finish(false);
       }
     };
+    document.addEventListener('keydown', onKeyDown, true);
     dlg.showModal();
-    $('#confirmCancelBtn').focus();
+    $('#confirmOkBtn').focus();
   });
 }
 
@@ -1290,7 +1307,9 @@ function renderDownloadsPage() {
 
   filtered.forEach((item, idx) => {
     const li = document.createElement('li');
-    li.className = 'dl-manage-row';
+    const dlKey = `dl:${item.queue_type}:${item.id}`;
+    li.className = 'dl-manage-row' + (state.selectedKey === dlKey ? ' selected' : '');
+    li.dataset.key = dlKey;
     const isActive = ['pending', 'searching', 'downloading'].includes(item.status);
     const pct = item.status === 'done'
       ? 100
@@ -1323,8 +1342,9 @@ function renderDownloadsPage() {
         <button type="button" class="act-btn danger dl-row-del">${isActive ? '取消并删除' : '删除'}</button>
       </div>
     `;
-    li.querySelector('.dl-row-del').onclick = () => deleteDownloadItem(item);
-    li.oncontextmenu = (e) => openDownloadItemContextMenu(e, item, li);
+    li.onclick = () => selectListRow(dlKey, li);
+    li.querySelector('.dl-row-del').onclick = (e) => { e.stopPropagation(); deleteDownloadItem(item); };
+    li.oncontextmenu = (e) => { selectListRow(dlKey, li); openDownloadItemContextMenu(e, item, li); };
     ul.appendChild(li);
   });
 }
@@ -1860,19 +1880,159 @@ async function openLyricEditor(track) {
 }
 
 /**
- * 删除 110 曲库中的单首音频及其配对 .lrc 文件（经自定义深色弹窗确认）。
+ * 单击选中当前主列表或下载队列中的一行，供 Delete 快捷键等操作定位目标。
+ */
+function selectListRow(key, rowEl = null) {
+  state.selectedKey = key;
+  document.querySelectorAll('#trackList .track-row.selected, #dlManageList .dl-manage-row.selected').forEach((el) => {
+    el.classList.remove('selected');
+  });
+  if (rowEl) rowEl.classList.add('selected');
+}
+
+/**
+ * 按步长增减音量（上下方向键），并同步更新音量条与提示文案。
+ */
+function adjustVolumeByStep(delta) {
+  const base = state.muted ? 0 : (Number.isFinite(state.volume) ? state.volume : 0.8);
+  const next = Math.round(Math.min(1, Math.max(0, base + delta)) * 100) / 100;
+  setVolume(next);
+  const pct = Math.round(next * 100);
+  showToast(pct === 0 ? '音量：0%（静音）' : `音量：${pct}%`);
+}
+
+/**
+ * 将当前音频播放进度快进或快退指定秒数（默认左右方向键 ±20 秒）。
+ */
+function seekAudioBySeconds(deltaSec) {
+  if (!state.currentTrack || !Number.isFinite(audio.duration) || audio.duration <= 0) {
+    return;
+  }
+  const next = Math.min(audio.duration, Math.max(0, (audio.currentTime || 0) + deltaSec));
+  audio.currentTime = next;
+  const pct = Math.min(100, (next / audio.duration) * 100);
+  $('#curTime').textContent = fmtTime(next);
+  $('#seekFill').style.width = `${pct}%`;
+  $('#seekThumb').style.left = `${pct}%`;
+  syncActiveLyric(next, true);
+  showToast(`${deltaSec >= 0 ? '快进' : '快退'} ${Math.abs(deltaSec)} 秒（${fmtTime(next)}）`);
+}
+
+/**
+ * 响应 Delete 快捷键删除当前视图中选中的曲目或下载队列任务（均经确认弹窗并支持回车确认）。
+ */
+async function triggerDeleteForSelected() {
+  if (state.view === 'library') {
+    const list = state.libraryTracks || [];
+    let idx = list.findIndex((t) => `library:${t.id}` === state.selectedKey);
+    if (idx < 0 && state.currentTrack?.kind === 'library') {
+      idx = list.findIndex((t) => t.id === state.currentTrack.id);
+    }
+    if (idx < 0) return;
+    const track = list[idx];
+    const nextCandidate = list[idx + 1] || list[idx - 1] || null;
+    const deleted = await deleteLocalTrack(track);
+    if (deleted) {
+      state.selectedKey = nextCandidate ? `library:${nextCandidate.id}` : null;
+      if (state.view === 'library') renderCurrentViewList();
+    }
+    return;
+  }
+
+  if (state.view === 'playlist' && state.activePlaylistId) {
+    const list = state.playlistTracks || [];
+    let idx = list.findIndex((t) => `library:${t.id}` === state.selectedKey);
+    if (idx < 0 && state.currentTrack?.kind === 'library') {
+      idx = list.findIndex((t) => t.id === state.currentTrack.id);
+    }
+    if (idx < 0) return;
+    const track = list[idx];
+    const nextCandidate = list[idx + 1] || list[idx - 1] || null;
+    const ok = await confirmDialog('移出歌单', `确定将《${track.title}》从当前歌单移出吗？\n不会删除 /mp3 目录中的歌曲原文件。`);
+    if (!ok) return;
+    try {
+      await apiFetch(`/playlists/${state.activePlaylistId}/tracks/${track.id}`, { method: 'DELETE' });
+      showToast(`已从歌单移出：${track.title}`);
+      state.selectedKey = nextCandidate ? `library:${nextCandidate.id}` : null;
+      await loadPlaylists();
+      await loadPlaylistTracks(state.activePlaylistId, $('#searchInput').value);
+    } catch (err) {
+      showToast('移出失败：' + err.message);
+    }
+    return;
+  }
+
+  if (state.view === 'local') {
+    const list = filterLocalTracks($('#searchInput').value);
+    let idx = list.findIndex((t) => t.key === state.selectedKey);
+    if (idx < 0 && state.currentTrack?.kind === 'local') {
+      idx = list.findIndex((t) => t.key === state.currentTrack.key);
+    }
+    if (idx < 0) return;
+    const item = list[idx];
+    const nextCandidate = list[idx + 1] || list[idx - 1] || null;
+    const ok = await confirmDialog('移除本机临时曲目', `确定从临时播放列表移除《${item.title}》吗？\n不会删除您电脑硬盘上的原文件。`);
+    if (!ok) return;
+    URL.revokeObjectURL(item.audioUrl);
+    state.localTracks = state.localTracks.filter((x) => x.key !== item.key);
+    $('#localCountBadge').textContent = String(state.localTracks.length);
+    state.selectedKey = nextCandidate ? nextCandidate.key : null;
+    renderCurrentViewList();
+    showToast(`已移除：${item.title}`);
+    return;
+  }
+
+  if (state.view === 'downloads') {
+    const list = getFilteredDownloadItems();
+    const idx = list.findIndex((it) => `dl:${it.queue_type}:${it.id}` === state.selectedKey);
+    if (idx < 0) return;
+    const item = list[idx];
+    const nextCandidate = list[idx + 1] || list[idx - 1] || null;
+    const isActive = ['pending', 'searching', 'downloading'].includes(item.status);
+    const ok = await confirmDialog(
+      isActive ? '取消并删除下载任务' : '删除下载记录',
+      `确定从下载队列删除《${item.title || item.name}》吗？\n${isActive ? '将立即中止当前下载并清理临时文件。' : '仅移出下载列表，不影响已入库歌曲。'}`,
+    );
+    if (!ok) return;
+    state.selectedKey = nextCandidate ? `dl:${nextCandidate.queue_type}:${nextCandidate.id}` : null;
+    await deleteDownloadItem(item);
+  }
+}
+
+/**
+ * 删除 110 曲库中的单首音频及其配对 .lrc 文件（经自定义深色弹窗确认，回车确认删除）。
  */
 async function deleteLocalTrack(track) {
   const ok = await confirmDialog('删除本地曲目', `确定从 110 的 /mp3 目录永久删除：\n${track.file}\n（若存在同名 .lrc 歌词也将一并删除）`);
-  if (!ok) return;
+  if (!ok) return false;
   try {
     await apiFetch(`/library/${track.id}`, { method: 'DELETE' });
+    // 若删除的是当前播放曲目，同步清理播放队列与当前播放状态
+    const deletedKey = `library:${track.id}`;
+    const qIdx = state.queue.findIndex((t) => t.key === deletedKey);
+    if (qIdx >= 0) {
+      state.queue.splice(qIdx, 1);
+      if (qIdx < state.queueIndex) state.queueIndex -= 1;
+      else if (qIdx === state.queueIndex) state.queueIndex = Math.min(state.queueIndex, state.queue.length - 1);
+      rebuildShuffleOrder(state.queueIndex);
+      renderQueueDrawer();
+    }
+    if (state.currentTrack?.key === deletedKey) {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+      state.currentTrack = null;
+      state.lyricLines = [];
+      renderBottomLyricBar(-1);
+    }
     showToast(`已删除：${track.title}`);
     await refreshLibrary(state.view === 'library' ? $('#searchInput').value : '');
     await loadPlaylists();
     if (state.activePlaylistId && state.view === 'playlist') await loadPlaylistTracks(state.activePlaylistId);
+    return true;
   } catch (err) {
     showToast('删除失败：' + err.message);
+    return false;
   }
 }
 
@@ -2255,6 +2415,7 @@ async function movePlaylistTrack(index, delta) {
 function switchView(view, playlistId = null) {
   state.view = view;
   state.activePlaylistId = view === 'playlist' ? playlistId : null;
+  state.selectedKey = null;
   $('#lyricsStage').hidden = true;
   closeMobileSidebar();
 
@@ -2365,7 +2526,9 @@ function renderCurrentViewList() {
   items.forEach((item, idx) => {
     const p = playableAll[idx];
     const li = document.createElement('li');
-    li.className = 'track-row' + (state.currentTrack?.key === p.key ? ' playing' : '');
+    li.className = 'track-row'
+      + (state.currentTrack?.key === p.key ? ' playing' : '')
+      + (state.selectedKey === p.key ? ' selected' : '');
     li.dataset.key = p.key;
 
     const tags = [];
@@ -2399,53 +2562,66 @@ function renderCurrentViewList() {
       <div class="col-actions"></div>
     `;
 
-    li.ondblclick = () => playFromList(playableAll, idx);
+    li.onclick = () => selectListRow(p.key, li);
+    li.ondblclick = () => { selectListRow(p.key, li); playFromList(playableAll, idx); };
     if (state.view === 'online') {
-      li.oncontextmenu = (e) => openTrackContextMenu(e, {
-        kind: 'online',
-        token: item.token,
-        songName: item.song_name,
-        singers: item.singers || '未知艺人',
-        playable: p,
-        playableList: playableAll,
-        idx,
-        rowEl: li,
-      });
+      li.oncontextmenu = (e) => {
+        selectListRow(p.key, li);
+        openTrackContextMenu(e, {
+          kind: 'online',
+          token: item.token,
+          songName: item.song_name,
+          singers: item.singers || '未知艺人',
+          playable: p,
+          playableList: playableAll,
+          idx,
+          rowEl: li,
+        });
+      };
     } else if (state.view === 'library') {
-      li.oncontextmenu = (e) => openTrackContextMenu(e, {
-        kind: 'library',
-        songName: item.title,
-        singers: item.artist || '未知艺人',
-        track: item,
-        playable: p,
-        playableList: playableAll,
-        idx,
-        rowEl: li,
-      });
+      li.oncontextmenu = (e) => {
+        selectListRow(p.key, li);
+        openTrackContextMenu(e, {
+          kind: 'library',
+          songName: item.title,
+          singers: item.artist || '未知艺人',
+          track: item,
+          playable: p,
+          playableList: playableAll,
+          idx,
+          rowEl: li,
+        });
+      };
     } else if (state.view === 'playlist') {
-      li.oncontextmenu = (e) => openTrackContextMenu(e, {
-        kind: 'playlist',
-        songName: item.title,
-        singers: item.artist || '未知艺人',
-        track: item,
-        playable: p,
-        playableList: playableAll,
-        idx,
-        playlistIndex: idx,
-        playlistTotal: items.length,
-        rowEl: li,
-      });
+      li.oncontextmenu = (e) => {
+        selectListRow(p.key, li);
+        openTrackContextMenu(e, {
+          kind: 'playlist',
+          songName: item.title,
+          singers: item.artist || '未知艺人',
+          track: item,
+          playable: p,
+          playableList: playableAll,
+          idx,
+          playlistIndex: idx,
+          playlistTotal: items.length,
+          rowEl: li,
+        });
+      };
     } else if (state.view === 'local') {
-      li.oncontextmenu = (e) => openTrackContextMenu(e, {
-        kind: 'local',
-        songName: item.title,
-        singers: item.artist || '本机文件',
-        localItem: item,
-        playable: p,
-        playableList: playableAll,
-        idx,
-        rowEl: li,
-      });
+      li.oncontextmenu = (e) => {
+        selectListRow(p.key, li);
+        openTrackContextMenu(e, {
+          kind: 'local',
+          songName: item.title,
+          singers: item.artist || '本机文件',
+          localItem: item,
+          playable: p,
+          playableList: playableAll,
+          idx,
+          rowEl: li,
+        });
+      };
     }
     li.querySelectorAll('.pl-tag').forEach((tagBtn) => {
       tagBtn.onclick = (e) => {
@@ -3104,19 +3280,51 @@ function initEvents() {
   $('#contentScroll').addEventListener('scroll', () => { closeTrackContextMenu(); closePlayModeMenu(); }, { passive: true });
   window.addEventListener('resize', () => { closeTrackContextMenu(); closePlayModeMenu(); });
 
-  // 全局快捷键与页面卸载资源释放
+  // 全局快捷键接管：上下音量、左右快进/快退 20 秒、Alt+左右切歌、空格播停、Delete 删除选中项
   document.addEventListener('keydown', (e) => {
+    // 任意自定义 dialog 打开期间交由弹窗自身按键逻辑处理（如删除确认框回车确认）
+    if (document.querySelector('dialog[open]')) return;
+
     if (e.key === 'Escape') {
       const menu = $('#trackContextMenu');
       if (menu && !menu.hidden) { closeTrackContextMenu(); return; }
       const modeMenu = $('#playModeMenu');
       if (modeMenu && !modeMenu.hidden) { closePlayModeMenu(); return; }
       if (!$('#lyricsStage').hidden) toggleLyricsStage(false);
+      return;
     }
-    if (['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
-    if (e.code === 'Space') { e.preventDefault(); $('#playBtn').click(); }
-    if (e.code === 'ArrowRight' && e.altKey) stepTrack(1);
-    if (e.code === 'ArrowLeft' && e.altKey) stepTrack(-1);
+    if (e.target && e.target.closest && e.target.closest('input, textarea, [contenteditable="true"]')) return;
+
+    const noMod = !e.ctrlKey && !e.metaKey && !e.altKey;
+    if (e.code === 'Space' && noMod) {
+      e.preventDefault();
+      $('#playBtn').click();
+      return;
+    }
+    if (e.code === 'ArrowUp' && noMod) {
+      e.preventDefault();
+      adjustVolumeByStep(0.05);
+      return;
+    }
+    if (e.code === 'ArrowDown' && noMod) {
+      e.preventDefault();
+      adjustVolumeByStep(-0.05);
+      return;
+    }
+    if (e.code === 'ArrowRight') {
+      if (e.altKey) { e.preventDefault(); stepTrack(1); }
+      else if (noMod) { e.preventDefault(); seekAudioBySeconds(20); }
+      return;
+    }
+    if (e.code === 'ArrowLeft') {
+      if (e.altKey) { e.preventDefault(); stepTrack(-1); }
+      else if (noMod) { e.preventDefault(); seekAudioBySeconds(-20); }
+      return;
+    }
+    if (e.key === 'Delete' && noMod) {
+      e.preventDefault();
+      triggerDeleteForSelected();
+    }
   });
   window.addEventListener('beforeunload', () => {
     state.localTracks.forEach((t) => URL.revokeObjectURL(t.audioUrl));

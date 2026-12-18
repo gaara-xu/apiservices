@@ -293,7 +293,10 @@ a:hover{color:var(--text)}
   transition:background .12s;
 }
 .track-row:hover{background:var(--bg-panel)}
+.track-row.selected{background:#1b2432;outline:1px solid #3c5270}
 .track-row.playing{background:var(--accent-soft)}
+.track-row.playing.selected{outline:1px solid var(--accent)}
+.dl-manage-row.selected{background:#1b2432;border-color:#4b678c}
 .track-idx{font-size:12px;color:var(--muted-2);text-align:center}
 .track-row.playing .track-idx{color:var(--accent);font-weight:700}
 .track-main{min-width:0}

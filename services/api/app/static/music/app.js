@@ -1778,9 +1778,11 @@ async function startOnlineDownload(token, songLabel, playlistId = null) {
 async function refreshLibrary(query = '') {
   try {
     const q = (query || '').trim();
-    const params = new URLSearchParams({ q, limit: '300' });
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
     if (state.libraryFavOnly) params.set('favorite', '1');
-    const data = await apiFetch(`/library?${params.toString()}`);
+    const qs = params.toString();
+    const data = await apiFetch(qs ? `/library?${qs}` : '/library');
     state.libraryTracks = data.items || [];
     if (!state.libraryFavOnly && !q) {
       $('#libraryCountBadge').textContent = String(data.total || 0);

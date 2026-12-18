@@ -673,6 +673,53 @@ class MusicChartsTests(unittest.TestCase):
         order_after = [it['id'] for it in self.client.get('/api/v1/music/library').json()['items']]
         self.assertEqual(order_after, order_before)
 
+    def test_library_list_has_no_300_or_500_truncation_limit(self):
+        """本地曲库默认返回全部曲目，不再受 300/500 条上限截断。"""
+        for i in range(520):
+            tid = f'00000000-0000-0000-0000-{i:012d}'
+            self.fake_db.tracks[tid] = {
+                'id': tid,
+                'rel_path': f'测试曲目{i:04d} - 歌手.mp3',
+                'rel_path_hash': f'hash-{i:04d}',
+                'lyric_rel_path': None,
+                'lyric_source': '',
+                'title': f'测试曲目{i:04d}',
+                'artist': '歌手',
+                'album': '',
+                'source': 'local',
+                'playlist_ids_json': '[]',
+                'ext': 'mp3',
+                'size_bytes': 1024,
+                'duration_sec': 180.0,
+                'bitrate_kbps': 320,
+                'sample_rate_hz': 44100,
+                'file_mtime_ns': 1000 + i,
+                'lyric_text': '',
+                'lyric_lines_json': '[]',
+                'title_pinyin': f'ceshiqumu{i:04d}',
+                'title_initials': f'csqm{i:04d}',
+                'artist_pinyin': 'geshou',
+                'lyric_pinyin': '',
+                'favorite': 0,
+                'play_count': 0,
+                'last_played_at': None,
+                'tags': '',
+                'note': '',
+                'created_at': f'2026-12-18 10:00:{i % 60:02d}',
+                'updated_at': f'2026-12-18 10:00:{i % 60:02d}',
+            }
+        resp = self.client.get('/api/v1/music/library')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body['total'], 520)
+        self.assertEqual(len(body['items']), 520)
+        # 模糊搜索同样返回超过 300/500 的全部命中项
+        resp_q = self.client.get('/api/v1/music/library?q=测试曲目')
+        self.assertEqual(len(resp_q.json()['items']), 520)
+        # 前端不再写死 limit: '300'
+        js = self.client.get('/music/static/app.js').text
+        self.assertNotIn("limit: '300'", js)
+
     def test_frontend_renamed_to_home_with_charts_section(self):
         """验证前端首页四榜 2×2 双列卡片、全局右键菜单、最底双行歌词条与下载管理视图，符合合规约束。"""
         html = self.client.get('/music').text

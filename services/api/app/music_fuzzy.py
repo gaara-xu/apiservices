@@ -313,11 +313,11 @@ def score_single_track(
     }
 
 
-def fuzzy_search_tracks(tracks: list[dict[str, Any]], query: str, limit: int = 80) -> list[dict[str, Any]]:
-    """对本地曲库列表执行三层融合模糊搜索并按匹配得分降序返回。"""
+def fuzzy_search_tracks(tracks: list[dict[str, Any]], query: str, limit: int | None = None) -> list[dict[str, Any]]:
+    """对本地曲库列表执行三层融合模糊搜索并按匹配得分降序返回；limit 为 None 时不截断返回全部结果。"""
     raw_query = (query or '').strip()
     if not raw_query:
-        return list(tracks[:limit])
+        return list(tracks[:limit]) if limit else list(tracks)
     norm_query = normalize_text(raw_query)
     tokens = [tok for tok in (normalize_text(p) for p in re.split(r'\s+', raw_query)) if tok]
     q_pinyin, q_initials = to_pinyin_pair(raw_query)
@@ -338,7 +338,8 @@ def fuzzy_search_tracks(tracks: list[dict[str, Any]], query: str, limit: int = 8
         merged['matched_time'] = hit['matched_time']
         scored.append((hit['score'], merged))
     scored.sort(key=lambda pair: (-pair[0], str(pair[1].get('title') or '')))
-    return [item for _, item in scored[:limit]]
+    sliced = scored[:limit] if limit else scored
+    return [item for _, item in sliced]
 
 
 def _extract_snippet_from_text(lyric_text: str, query: str) -> str:

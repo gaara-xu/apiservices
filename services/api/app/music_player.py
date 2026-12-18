@@ -1044,7 +1044,7 @@ class PlaylistTrackAdd(BaseModel):
 
 
 class PlaylistOrderBody(BaseModel):
-    track_ids: list[str] = Field(min_length=1, max_length=500)
+    track_ids: list[str] = Field(min_length=1)
 
 
 # ---------------------------------------------------------------------------
@@ -2207,9 +2207,9 @@ def list_or_search_library(
     playlist_id: int | None = Query(None, ge=0),
     favorite: int | None = Query(None, ge=0, le=1),
     tag: str = Query('', max_length=64),
-    limit: int = Query(100, ge=1, le=500),
+    limit: int | None = Query(None, ge=1),
 ):
-    """查询 110 歌曲总表（附带每首歌所属全部歌单及扩展信息）；支持歌名/歌词/拼音模糊搜与歌单/收藏/标签筛选。"""
+    """查询 110 歌曲总表（默认返回全部不限制条数，附带每首歌所属全部歌单及扩展信息）；支持歌名/歌词/拼音模糊搜与歌单/收藏/标签筛选。"""
     with connect() as conn, conn.cursor() as cur:
         cur.execute('SELECT * FROM music_tracks ORDER BY created_at DESC, id ASC')
         rows = cur.fetchall()
@@ -2236,7 +2236,7 @@ def list_or_search_library(
     if q.strip():
         matched = fuzzy_search_tracks(filtered, q.strip(), limit=limit)
     else:
-        matched = filtered[:limit]
+        matched = filtered[:limit] if limit is not None else filtered
     return {
         'total': len(filtered),
         'query': q.strip(),
@@ -2769,7 +2769,7 @@ def list_playlist_tracks(playlist_id: int, q: str = Query('', max_length=120)):
         )
         rows = cur.fetchall()
         _attach_playlists_to_rows(cur, rows)
-    matched = fuzzy_search_tracks(rows, q.strip(), limit=500) if q.strip() else rows
+    matched = fuzzy_search_tracks(rows, q.strip(), limit=None) if q.strip() else rows
     return {
         'playlist': pl,
         'total': len(rows),

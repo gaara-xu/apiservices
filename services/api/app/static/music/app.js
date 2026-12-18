@@ -610,8 +610,70 @@ function syncActiveLyric(currentSec, force = false) {
   }
 }
 
+const mediaActionTimestamps = {};
+
 /**
- * 同步浏览器 Media Session 元数据与系统媒体按键控制。
+ * 判断物理多媒体键动作是否在极短时间内已被 MediaSession 或 keydown 处理，避免双重触发。
+ */
+function shouldSkipDuplicateMediaAction(action, windowMs = 300) {
+  const now = performance.now();
+  const prev = mediaActionTimestamps[action] || 0;
+  if (now - prev < windowMs) return true;
+  mediaActionTimestamps[action] = now;
+  return false;
+}
+
+/**
+ * 停止当前播放并归零进度条与歌词状态（供物理停止键与 MediaSession stop 使用）。
+ */
+function stopPlayback() {
+  audio.pause();
+  if (Number.isFinite(audio.duration) && audio.duration > 0) {
+    audio.currentTime = 0;
+  }
+  $('#curTime').textContent = '0:00';
+  $('#seekFill').style.width = '0%';
+  $('#seekThumb').style.left = '0%';
+  syncActiveLyric(0, true);
+  syncMediaSessionPlaybackState('none');
+  if (state.currentTrack) showToast(`已停止播放：${state.currentTrack.title}`);
+}
+
+/**
+ * 同步浏览器 Media Session 的播放状态与进度条位置（供系统媒体浮层与物理媒体键识别状态）。
+ */
+function syncMediaSessionPlaybackState(forceState = null) {
+  if (!('mediaSession' in navigator)) return;
+  try {
+    if (forceState) {
+      navigator.mediaSession.playbackState = forceState;
+    } else if (!state.currentTrack) {
+      navigator.mediaSession.playbackState = 'none';
+    } else {
+      navigator.mediaSession.playbackState = audio.paused ? 'paused' : 'playing';
+    }
+  } catch {
+    // 忽略部分浏览器不支持 playbackState
+  }
+  try {
+    if (
+      typeof navigator.mediaSession.setPositionState === 'function'
+      && Number.isFinite(audio.duration)
+      && audio.duration > 0
+    ) {
+      navigator.mediaSession.setPositionState({
+        duration: audio.duration,
+        playbackRate: audio.playbackRate || 1,
+        position: Math.min(audio.duration, Math.max(0, audio.currentTime || 0)),
+      });
+    }
+  } catch {
+    // 忽略部分浏览器不支持 setPositionState
+  }
+}
+
+/**
+ * 同步浏览器 Media Session 元数据与系统物理媒体按键控制（播放/暂停/停止/上下首/快进退）。
  */
 function updateMediaSession(track) {
   if (!('mediaSession' in navigator)) return;
@@ -621,13 +683,51 @@ function updateMediaSession(track) {
       artist: track.artist || '未知艺人',
       album: track.album || '声轨音乐',
     });
-    navigator.mediaSession.setActionHandler('play', () => audio.play());
-    navigator.mediaSession.setActionHandler('pause', () => audio.pause());
-    navigator.mediaSession.setActionHandler('previoustrack', () => stepTrack(-1));
-    navigator.mediaSession.setActionHandler('nexttrack', () => stepTrack(1));
   } catch {
-    // 忽略部分浏览器不支持的媒体会话动作
+    // 忽略部分浏览器不支持 MediaMetadata
   }
+  const bindAction = (action, handler) => {
+    try {
+      navigator.mediaSession.setActionHandler(action, handler);
+    } catch {
+      // 单个 action 不支持时不影响其余媒体键注册
+    }
+  };
+  bindAction('play', () => {
+    if (shouldSkipDuplicateMediaAction('playpause')) return;
+    if (state.currentTrack) audio.play().catch(() => {});
+    else if (state.queue.length) loadAndPlayTrack(state.queue[0]);
+  });
+  bindAction('pause', () => {
+    if (shouldSkipDuplicateMediaAction('playpause')) return;
+    audio.pause();
+  });
+  bindAction('stop', () => {
+    if (shouldSkipDuplicateMediaAction('stop')) return;
+    stopPlayback();
+  });
+  bindAction('previoustrack', () => {
+    if (shouldSkipDuplicateMediaAction('prev')) return;
+    stepTrack(-1);
+  });
+  bindAction('nexttrack', () => {
+    if (shouldSkipDuplicateMediaAction('next')) return;
+    stepTrack(1);
+  });
+  bindAction('seekbackward', (details) => {
+    seekAudioBySeconds(-(details?.seekOffset || 20));
+  });
+  bindAction('seekforward', (details) => {
+    seekAudioBySeconds(details?.seekOffset || 20);
+  });
+  bindAction('seekto', (details) => {
+    if (Number.isFinite(details?.seekTime) && Number.isFinite(audio.duration) && audio.duration > 0) {
+      audio.currentTime = Math.min(audio.duration, Math.max(0, details.seekTime));
+      syncActiveLyric(audio.currentTime, true);
+      syncMediaSessionPlaybackState();
+    }
+  });
+  syncMediaSessionPlaybackState();
 }
 
 /**
@@ -3218,15 +3318,23 @@ function initEvents() {
   bindSlider($('#volTrack'), (ratio) => setVolume(ratio));
 
   // Audio 元素事件
-  audio.addEventListener('play', () => { $('#playBtn').textContent = '⏸'; });
-  audio.addEventListener('pause', () => { $('#playBtn').textContent = '▶'; });
+  audio.addEventListener('play', () => {
+    $('#playBtn').textContent = '⏸';
+    syncMediaSessionPlaybackState('playing');
+  });
+  audio.addEventListener('pause', () => {
+    $('#playBtn').textContent = '▶';
+    syncMediaSessionPlaybackState(state.currentTrack ? 'paused' : 'none');
+  });
   audio.addEventListener('loadedmetadata', () => {
     $('#durTime').textContent = fmtTime(audio.duration);
     if (state.pendingSeekSec !== null && Number.isFinite(audio.duration)) {
       audio.currentTime = Math.min(state.pendingSeekSec, Math.max(0, audio.duration - 1));
       state.pendingSeekSec = null;
     }
+    syncMediaSessionPlaybackState();
   });
+  audio.addEventListener('seeked', () => syncMediaSessionPlaybackState());
   audio.addEventListener('timeupdate', () => {
     const dur = audio.duration || 0;
     const cur = audio.currentTime || 0;
@@ -3282,8 +3390,43 @@ function initEvents() {
   $('#contentScroll').addEventListener('scroll', () => { closeTrackContextMenu(); closePlayModeMenu(); }, { passive: true });
   window.addEventListener('resize', () => { closeTrackContextMenu(); closePlayModeMenu(); });
 
-  // 全局快捷键接管：上下音量、左右快进/快退 20 秒、Alt+左右切歌、空格播停、Delete 删除选中项
+  // 全局快捷键接管：物理多媒体键兜底、上下音量、左右快进/快退 20 秒、Alt+左右切歌、空格播停、Delete 删除选中项
   document.addEventListener('keydown', (e) => {
+    // 物理独立多媒体键在前台兜底响应（带 300ms 防抖避免与系统 MediaSession 重复触发）
+    if (e.key === 'MediaPlayPause' || e.code === 'MediaPlayPause') {
+      e.preventDefault();
+      if (!shouldSkipDuplicateMediaAction('playpause')) $('#playBtn').click();
+      return;
+    }
+    if (e.key === 'MediaPlay') {
+      e.preventDefault();
+      if (!shouldSkipDuplicateMediaAction('playpause')) {
+        if (state.currentTrack) audio.play().catch(() => {});
+        else if (state.queue.length) loadAndPlayTrack(state.queue[0]);
+      }
+      return;
+    }
+    if (e.key === 'MediaPause') {
+      e.preventDefault();
+      if (!shouldSkipDuplicateMediaAction('playpause')) audio.pause();
+      return;
+    }
+    if (e.key === 'MediaStop' || e.code === 'MediaStop') {
+      e.preventDefault();
+      if (!shouldSkipDuplicateMediaAction('stop')) stopPlayback();
+      return;
+    }
+    if (e.key === 'MediaTrackPrevious' || e.code === 'MediaTrackPrevious') {
+      e.preventDefault();
+      if (!shouldSkipDuplicateMediaAction('prev')) stepTrack(-1);
+      return;
+    }
+    if (e.key === 'MediaTrackNext' || e.code === 'MediaTrackNext') {
+      e.preventDefault();
+      if (!shouldSkipDuplicateMediaAction('next')) stepTrack(1);
+      return;
+    }
+
     // 任意自定义 dialog 打开期间交由弹窗自身按键逻辑处理（如删除确认框回车确认）
     if (document.querySelector('dialog[open]')) return;
 

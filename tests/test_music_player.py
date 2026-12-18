@@ -121,6 +121,11 @@ class _FakeCursor:
             row['updated_at'] = '2026-12-17 13:00:00'
             self.db.tracks[row['id']] = row
             self.rowcount = 1
+        elif s.startswith('UPDATE music_tracks SET lyric_source=%s WHERE id='):
+            lsrc, tid = params
+            if tid in self.db.tracks:
+                self.db.tracks[tid]['lyric_source'] = lsrc
+                self.rowcount = 1
         elif s.startswith('UPDATE music_tracks SET favorite=%s WHERE id='):
             fav, tid = params
             if tid in self.db.tracks:
@@ -291,6 +296,45 @@ class _FakeCursor:
             matched = [dict(j) for j in self.db.background_jobs.values() if j['kind'] == kind]
             matched.sort(key=lambda x: str(x.get('updated_at') or ''), reverse=True)
             self._rows = matched[:limit]
+        elif s.startswith('SELECT id, group_id FROM background_jobs WHERE id=%s AND kind='):
+            jid, kind = params
+            j = self.db.background_jobs.get(jid)
+            self._rows = [{'id': j['id'], 'group_id': j['group_id']}] if (j and j['kind'] == kind) else []
+        elif s.startswith('DELETE FROM background_jobs WHERE id=%s AND kind='):
+            jid, kind = params
+            j = self.db.background_jobs.get(jid)
+            if j and j['kind'] == kind:
+                del self.db.background_jobs[jid]
+                self.rowcount = 1
+        elif s.startswith("SELECT id, group_id FROM background_jobs WHERE kind=%s AND state IN ('completed','failed')"):
+            kind = params[0]
+            self._rows = [
+                {'id': j['id'], 'group_id': j['group_id']}
+                for j in self.db.background_jobs.values()
+                if j['kind'] == kind and j['state'] in ('completed', 'failed')
+            ]
+        elif s.startswith('SELECT id, group_id FROM background_jobs WHERE kind='):
+            kind = params[0]
+            self._rows = [
+                {'id': j['id'], 'group_id': j['group_id']}
+                for j in self.db.background_jobs.values()
+                if j['kind'] == kind
+            ]
+        elif s.startswith("DELETE FROM background_jobs WHERE kind=%s AND state IN ('completed','failed')"):
+            kind = params[0]
+            victims = [
+                jid for jid, j in self.db.background_jobs.items()
+                if j['kind'] == kind and j['state'] in ('completed', 'failed')
+            ]
+            for jid in victims:
+                del self.db.background_jobs[jid]
+            self.rowcount = len(victims)
+        elif s.startswith('DELETE FROM background_jobs WHERE kind='):
+            kind = params[0]
+            victims = [jid for jid, j in self.db.background_jobs.items() if j['kind'] == kind]
+            for jid in victims:
+                del self.db.background_jobs[jid]
+            self.rowcount = len(victims)
         elif s.startswith('DELETE FROM music_playlist_items WHERE playlist_id='):
             pid, tid = int(params[0]), params[1]
             if (pid, tid) in self.db.playlist_items:

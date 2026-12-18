@@ -680,8 +680,8 @@ class _NullChartProgress:
         return lambda *args, **kwargs: None
 
 
-def _stream_download_to_part(candidate: dict[str, Any], part_path: Path, on_progress=None) -> int:
-    """将候选纯音频流式下载到临时 .part 文件并校验非视频与非空字节，返回写入字节数。"""
+def _stream_download_to_part(candidate: dict[str, Any], part_path: Path, on_progress=None, should_cancel=None) -> int:
+    """将候选纯音频流式下载到临时 .part 文件并校验非视频与非空字节，支持中途取消检查，返回写入字节数。"""
     proxy = httpx_proxy_for_region(candidate.get('region', 'cn'))
     headers = {str(k): str(v) for k, v in (candidate.get('headers') or {}).items() if v is not None}
     cookies = candidate.get('cookies') or {}
@@ -698,6 +698,8 @@ def _stream_download_to_part(candidate: dict[str, Any], part_path: Path, on_prog
             last_b = 0
             with part_path.open('wb') as fp:
                 for chunk in resp.iter_bytes(chunk_size=131072):
+                    if should_cancel and should_cancel():
+                        raise RuntimeError('下载任务已取消')
                     if not chunk:
                         continue
                     fp.write(chunk)
@@ -753,20 +755,37 @@ def ensure_preview_audio(chart_id: str, item: dict[str, Any]) -> Path:
         raise RuntimeError(f'低音质试听音频下载失败: {last_err}')
 
 
+_FAILED_CHART_LYRIC_LOCK = threading.Lock()
+_FAILED_CHART_LYRIC_KEYS: set[str] = set()
+
+
 async def fetch_chart_track_lyric(chart_id: str, item: dict[str, Any]) -> str:
-    """获取排行榜曲目歌词：优先读临时缓存 .lrc，否则免登录在线拉取并缓存至 tmp/preview。"""
+    """获取排行榜曲目歌词：优先读临时缓存 .lrc，缺失时自动拉取一次；若失败则记录标记不再继续重试。"""
     pdir = preview_tmp_dir()
-    lrc_path = pdir / f"{chart_id}_{item['item_id']}.lrc"
+    item_id = item['item_id']
+    lrc_path = pdir / f'{chart_id}_{item_id}.lrc'
     if lrc_path.is_file():
         return lrc_path.read_text(encoding='utf-8', errors='replace')
-    lrc, _ = await online_fetch_lyric(item.get('song_name') or '', item.get('singers') or '')
+    fail_key = f'{chart_id}:{item_id}'
+    with _FAILED_CHART_LYRIC_LOCK:
+        if fail_key in _FAILED_CHART_LYRIC_KEYS:
+            return ''
+    try:
+        lrc, _ = await online_fetch_lyric(item.get('song_name') or '', item.get('singers') or '')
+    except Exception:
+        lrc = ''
     if lrc:
         try:
             pdir.mkdir(parents=True, exist_ok=True)
             _atomic_write_bytes(lrc_path, lrc.encode('utf-8'))
         except Exception:
             pass
-    return lrc
+        return lrc
+    with _FAILED_CHART_LYRIC_LOCK:
+        if len(_FAILED_CHART_LYRIC_KEYS) > 2000:
+            _FAILED_CHART_LYRIC_KEYS.clear()
+        _FAILED_CHART_LYRIC_KEYS.add(fail_key)
+    return ''
 
 
 def resolve_best_quality_candidates(item: dict[str, Any]) -> list[dict[str, Any]]:

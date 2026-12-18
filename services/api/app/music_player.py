@@ -706,27 +706,36 @@ class TrackRegistry:
 
 
 class DownloadTracker:
-    """后台分块下载任务的有界内存进度跟踪器。"""
+    """后台分块下载任务的有界内存进度跟踪器，支持列表查询、取消拦截与记录删除。"""
 
     def __init__(self, max_items: int = 200, ttl_seconds: int = 86400) -> None:
         self._lock = threading.Lock()
         self._records: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._cancelled: set[str] = set()
         self._max_items = max_items
         self._ttl = ttl_seconds
 
+    def _now_str(self) -> str:
+        """返回北京时间格式化的时间戳字符串。"""
+        return datetime.now(BEIJING_TZ).replace(tzinfo=None).isoformat(sep=' ', timespec='seconds')
+
     def update(self, download_id: str, **fields: Any) -> None:
-        """更新指定下载任务进度字段并淘汰过期记录。"""
+        """更新指定下载任务进度字段并淘汰过期记录；已取消删除的任务不再回写。"""
         now = time.monotonic()
+        ts = self._now_str()
         with self._lock:
+            if download_id in self._cancelled:
+                return
             expired = [k for k, v in self._records.items() if now - v.get('_mono', now) > self._ttl]
             for k in expired:
                 self._records.pop(k, None)
             if download_id not in self._records:
                 while len(self._records) >= self._max_items:
                     self._records.popitem(last=False)
-                self._records[download_id] = {}
+                self._records[download_id] = {'created_at': ts}
             rec = self._records[download_id]
             rec.update(fields)
+            rec['updated_at'] = ts
             rec['_mono'] = now
             self._records.move_to_end(download_id)
 
@@ -737,6 +746,66 @@ class DownloadTracker:
             if not rec:
                 return None
             return {k: v for k, v in rec.items() if k != '_mono'}
+
+    def is_cancelled(self, download_id: str) -> bool:
+        """检查任务是否已被用户在下载管理中删除或取消。"""
+        with self._lock:
+            return download_id in self._cancelled
+
+    def cancel_and_delete(self, download_id: str) -> dict[str, Any] | None:
+        """标记任务取消并从内存队列中删除，返回被删除的旧记录副本。"""
+        with self._lock:
+            if len(self._cancelled) > 2000:
+                self._cancelled.clear()
+            self._cancelled.add(download_id)
+            rec = self._records.pop(download_id, None)
+            if not rec:
+                return None
+            return {k: v for k, v in rec.items() if k != '_mono'}
+
+    def list_items(self, include_internal: bool = False) -> list[tuple[str, dict[str, Any]]]:
+        """按最近更新时间倒序列出内存下载任务，默认排除 upgrade- 内部辅助进度键。"""
+        now = time.monotonic()
+        with self._lock:
+            expired = [k for k, v in self._records.items() if now - v.get('_mono', now) > self._ttl]
+            for k in expired:
+                self._records.pop(k, None)
+            out: list[tuple[str, dict[str, Any]]] = []
+            for did, rec in reversed(list(self._records.items())):
+                if not include_internal and did.startswith('upgrade-'):
+                    continue
+                out.append((did, {k: v for k, v in rec.items() if k != '_mono'}))
+            return out
+
+    def clear(self, scope: str = 'completed') -> list[str]:
+        """批量清空已完成/失败任务（scope=completed）或清空并取消全部内存任务（scope=all）。"""
+        removed: list[str] = []
+        with self._lock:
+            for did in list(self._records.keys()):
+                if did.startswith('upgrade-'):
+                    continue
+                rec = self._records[did]
+                status = str(rec.get('status') or '')
+                if scope == 'all' or status in ('done', 'error'):
+                    self._records.pop(did, None)
+                    self._cancelled.add(did)
+                    removed.append(did)
+        return removed
+
+
+LYRIC_AUTO_FAILED_SOURCE = 'auto_failed'
+_LYRIC_LOCKS_GUARD = threading.Lock()
+_LYRIC_TRACK_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_lyric_fetch_lock(track_id: str) -> threading.Lock:
+    """获取单曲歌词自动补抓互斥锁，避免同一曲目并发重复联网请求。"""
+    with _LYRIC_LOCKS_GUARD:
+        lock = _LYRIC_TRACK_LOCKS.get(track_id)
+        if lock is None:
+            lock = threading.Lock()
+            _LYRIC_TRACK_LOCKS[track_id] = lock
+        return lock
 
 
 REGISTRY = TrackRegistry()
@@ -1133,6 +1202,9 @@ def _run_chart_download_task(
             done = 0
             last_err: Exception | None = None
             for cand in candidates[:6]:
+                if DOWNLOADS.is_cancelled(download_id):
+                    part_path.unlink(missing_ok=True)
+                    return
                 ext = cand['ext']
                 fname = _canonical_download_filename(song_name, singers, ext)
                 DOWNLOADS.update(
@@ -1148,13 +1220,20 @@ def _run_chart_download_task(
                         cand,
                         part_path,
                         on_progress=lambda d, t, sp: DOWNLOADS.update(download_id, downloaded=d, total=t, speed=sp),
+                        should_cancel=lambda: DOWNLOADS.is_cancelled(download_id),
                     )
                     chosen = cand
                     break
                 except Exception as exc:
                     part_path.unlink(missing_ok=True)
+                    if DOWNLOADS.is_cancelled(download_id):
+                        return
                     last_err = exc
                     continue
+
+            if DOWNLOADS.is_cancelled(download_id):
+                part_path.unlink(missing_ok=True)
+                return
 
             if not chosen or done <= 0:
                 if existing_disk:
@@ -1240,7 +1319,17 @@ def download_chart_track(body: ChartDownloadRequest):
                 content={**linked, 'removed_preview_files': removed_preview},
             )
     download_id = uuid.uuid4().hex[:16]
-    DOWNLOADS.update(download_id, status='starting', name=song_name, downloaded=0, total=0, speed=0)
+    DOWNLOADS.update(
+        download_id,
+        status='starting',
+        queue_type='chart',
+        title=song_name,
+        artist=singers,
+        name=song_name,
+        downloaded=0,
+        total=0,
+        speed=0,
+    )
     threading.Thread(
         target=_run_chart_download_task,
         args=(download_id, dict(item), target_playlists, body.favorite, body.skip_if_exists),
@@ -1383,12 +1472,33 @@ async def stream_online_audio(token: str, request: Request):
 
 
 @router.get('/api/v1/music/lyric/{token}')
-def get_online_lyric(token: str):
-    """获取在线搜索曲目的 LRC 歌词文本。"""
+async def get_online_lyric(token: str, auto_fetch: int = Query(0, ge=0, le=1)):
+    """获取在线搜索曲目的 LRC 歌词文本；auto_fetch=1 且原歌词为空时自动拉取一次，失败则标记不再重试。"""
     entry = REGISTRY.get(token)
     if not entry:
-        return {'lyric': ''}
-    return {'lyric': str(getattr(entry['song_info'], 'lyric', '') or '')}
+        return {'lyric': '', 'auto_fetched': False, 'auto_fetch_failed': False}
+    song = entry['song_info']
+    existing = str(getattr(song, 'lyric', '') or '').strip()
+    if existing:
+        return {'lyric': existing, 'auto_fetched': False, 'auto_fetch_failed': False}
+    if not auto_fetch:
+        return {'lyric': '', 'auto_fetched': False, 'auto_fetch_failed': bool(entry.get('lyric_auto_failed'))}
+    if entry.get('lyric_auto_failed'):
+        return {'lyric': '', 'auto_fetched': False, 'auto_fetch_failed': True}
+    title = str(getattr(song, 'song_name', '') or '').strip()
+    artist = str(getattr(song, 'singers', '') or '').strip()
+    try:
+        lrc, provider = await online_fetch_lyric(title, artist)
+    except Exception:
+        lrc, provider = '', ''
+    if lrc:
+        try:
+            setattr(song, 'lyric', lrc)
+        except Exception:
+            pass
+        return {'lyric': lrc, 'auto_fetched': True, 'auto_fetch_failed': False, 'provider': provider}
+    entry['lyric_auto_failed'] = True
+    return {'lyric': '', 'auto_fetched': False, 'auto_fetch_failed': True}
 
 
 _DOWNLOAD_LOCKS_GUARD = threading.Lock()
@@ -1759,6 +1869,8 @@ def _run_download_task(
                     last_b = 0
                     with part_path.open('wb') as fp:
                         for chunk in resp.iter_bytes(chunk_size=262144):
+                            if DOWNLOADS.is_cancelled(download_id):
+                                raise RuntimeError('下载任务已取消')
                             if not chunk:
                                 continue
                             fp.write(chunk)
@@ -1768,6 +1880,9 @@ def _run_download_task(
                                 speed = (done - last_b) / max(now - last_t, 0.001)
                                 DOWNLOADS.update(download_id, downloaded=done, total=total, speed=speed)
                                 last_t, last_b = now, done
+            if DOWNLOADS.is_cancelled(download_id):
+                part_path.unlink(missing_ok=True)
+                return
             if done <= 0:
                 raise ValueError('下载文件为空')
 
@@ -1830,13 +1945,227 @@ def start_online_download(body: DownloadRequest):
                 content={**linked, 'removed_preview_files': removed_preview},
             )
     download_id = uuid.uuid4().hex[:16]
-    DOWNLOADS.update(download_id, status='starting', name=song_name, downloaded=0, total=0, speed=0)
+    DOWNLOADS.update(
+        download_id,
+        status='starting',
+        queue_type='manual',
+        title=song_name,
+        artist=singers,
+        name=song_name,
+        downloaded=0,
+        total=0,
+        speed=0,
+    )
     threading.Thread(
         target=_run_download_task,
         args=(download_id, body.token, target_playlists, body.favorite, body.skip_if_exists),
         daemon=True,
     ).start()
     return {'download_id': download_id, 'status': 'starting', 'removed_preview_files': removed_preview}
+
+
+def _format_manual_download_item(did: str, rec: dict[str, Any]) -> dict[str, Any]:
+    """将内存下载任务记录规整为下载管理统一条目格式。"""
+    status_raw = str(rec.get('status') or 'starting')
+    qtype = 'manual' if rec.get('queue_type') != 'chart' else 'chart'
+    qlabel = '榜单下载' if qtype == 'chart' else '手动下载'
+    if status_raw == 'starting':
+        status, stage_text = 'pending', '准备下载'
+    elif status_raw == 'downloading':
+        status, stage_text = 'downloading', '下载中'
+    elif status_raw == 'done':
+        status = 'done'
+        if rec.get('duplicate'):
+            stage_text = '曲库已有（已复用）'
+        elif rec.get('upgraded'):
+            stage_text = f"已升级({str(rec.get('ext') or '').upper()})"
+        else:
+            stage_text = f"已存({str(rec.get('ext') or '').upper()})" if rec.get('ext') else '已存入 /mp3'
+    else:
+        status, stage_text = 'error', str(rec.get('message') or '下载失败')
+    return {
+        'id': did,
+        'queue_type': qtype,
+        'queue_label': qlabel,
+        'title': str(rec.get('title') or rec.get('name') or did),
+        'artist': str(rec.get('artist') or ''),
+        'name': str(rec.get('name') or rec.get('title') or did),
+        'status': status,
+        'stage_text': stage_text,
+        'downloaded': int(rec.get('downloaded') or 0),
+        'total': int(rec.get('total') or 0),
+        'speed': float(rec.get('speed') or 0),
+        'ext': str(rec.get('ext') or ''),
+        'duplicate': bool(rec.get('duplicate')),
+        'upgraded': bool(rec.get('upgraded')),
+        'track_id': rec.get('track_id'),
+        'download_url': rec.get('download_url'),
+        'error': rec.get('message') if status == 'error' else None,
+        'created_at': rec.get('created_at'),
+        'updated_at': rec.get('updated_at'),
+    }
+
+
+def _format_upgrade_download_item(row: dict[str, Any]) -> dict[str, Any]:
+    """将 MySQL background_jobs 中的 MP3 高品自动升级任务规整为下载管理统一条目格式。"""
+    payload = json.loads(row['payload']) if isinstance(row.get('payload'), str) else (row.get('payload') or {})
+    result = json.loads(row['result']) if isinstance(row.get('result'), str) else (row.get('result') or {})
+    track_ref = row.get('group_id') or payload.get('track_id')
+    live = DOWNLOADS.get(f"upgrade-{row['id']}") or (DOWNLOADS.get(f"upgrade-{track_ref}") if track_ref else None) or {}
+    bg_state = str(row.get('state') or 'pending')
+    res_status = str(result.get('status') or '')
+    if bg_state == 'failed':
+        status, stage_text = 'error', str(row.get('error') or '高品升级失败')
+    elif bg_state == 'pending':
+        status, stage_text = 'pending', '排队等待寻源'
+    elif bg_state == 'running':
+        if live.get('stage') == 'downloading':
+            status, stage_text = 'downloading', '下载高品替换中'
+        else:
+            status, stage_text = 'searching', '正在寻找更高音质'
+    else:
+        status = 'done'
+        if res_status == 'upgraded':
+            ext_u = str(result.get('new_ext') or 'FLAC').upper()
+            stage_text = f'已自动升级({ext_u}) · 旧MP3已删'
+        elif res_status == 'no_higher_quality':
+            stage_text = '暂无更高音质（保留原MP3）'
+        elif res_status == 'already_upgraded':
+            stage_text = '已是更高音质'
+        elif res_status == 'skipped':
+            stage_text = str(result.get('reason') or '已跳过')
+        else:
+            stage_text = '已完成'
+    new_ext = str(result.get('new_ext') or live.get('ext') or '')
+    return {
+        'id': row['id'],
+        'queue_type': 'upgrade',
+        'queue_label': 'MP3高品升级',
+        'title': str(payload.get('title') or result.get('title') or 'MP3 升级任务'),
+        'artist': str(payload.get('artist') or result.get('artist') or ''),
+        'name': str(result.get('new_rel_path') or payload.get('rel_path') or payload.get('title') or row['id']),
+        'status': status,
+        'stage_text': stage_text,
+        'downloaded': int(result.get('new_size_bytes') or live.get('downloaded') or 0),
+        'total': int(result.get('new_size_bytes') or live.get('total') or 0),
+        'speed': float(live.get('speed') or 0) if status == 'downloading' else 0.0,
+        'ext': new_ext,
+        'duplicate': False,
+        'upgraded': res_status == 'upgraded',
+        'track_id': track_ref,
+        'download_url': f'/api/v1/music/library/{track_ref}/audio?download=1' if track_ref and res_status == 'upgraded' else None,
+        'error': row.get('error') if status == 'error' else None,
+        'created_at': _format_dt(row.get('created_at')),
+        'updated_at': _format_dt(row.get('updated_at')),
+    }
+
+
+@router.get('/api/v1/music/downloads')
+def list_all_download_queues(limit: int = Query(100, ge=1, le=300)):
+    """统一列出全部下载队列（手动/榜单下载任务 + MySQL 持久 MP3 自动高品升级队列），供下载管理页展示与删除。"""
+    manual_items = [_format_manual_download_item(did, rec) for did, rec in DOWNLOADS.list_items(include_internal=False)]
+    upgrade_rows: list[dict[str, Any]] = []
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, group_id, payload, state, result, error, attempts, created_at, updated_at "
+            "FROM background_jobs WHERE kind=%s ORDER BY updated_at DESC, created_at DESC LIMIT %s",
+            (UPGRADE_JOB_KIND, limit),
+        )
+        upgrade_rows = cur.fetchall()
+    upgrade_items = [_format_upgrade_download_item(r) for r in upgrade_rows]
+
+    all_items = manual_items + upgrade_items
+    all_items.sort(key=lambda x: str(x.get('updated_at') or x.get('created_at') or ''), reverse=True)
+    all_items = all_items[:limit]
+    active_count = sum(1 for it in all_items if it['status'] in ('pending', 'searching', 'downloading'))
+    return {
+        'total': len(all_items),
+        'active_count': active_count,
+        'manual_count': len(manual_items),
+        'upgrade_count': len(upgrade_items),
+        'items': all_items,
+    }
+
+
+@router.delete('/api/v1/music/downloads/{item_id}')
+def delete_download_queue_item(item_id: str, queue_type: str = Query('', max_length=24)):
+    """删除单条下载队列任务（若进行中则立即中止下载并清理临时 .part 文件；绝不删除已入库的正式音频文件）。"""
+    deleted_manual = False
+    deleted_upgrade = False
+
+    if queue_type != 'upgrade':
+        old = DOWNLOADS.cancel_and_delete(item_id)
+        if old is not None:
+            deleted_manual = True
+            (tmp_dir() / f'{item_id}.part').unlink(missing_ok=True)
+
+    if queue_type in ('', 'upgrade') and not deleted_manual:
+        DOWNLOADS.cancel_and_delete(f'upgrade-{item_id}')
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                'SELECT id, group_id FROM background_jobs WHERE id=%s AND kind=%s',
+                (item_id, UPGRADE_JOB_KIND),
+            )
+            row = cur.fetchone()
+            if row:
+                if row.get('group_id'):
+                    DOWNLOADS.cancel_and_delete(f"upgrade-{row['group_id']}")
+                cur.execute(
+                    'DELETE FROM background_jobs WHERE id=%s AND kind=%s',
+                    (item_id, UPGRADE_JOB_KIND),
+                )
+                deleted_upgrade = cur.rowcount > 0
+                conn.commit()
+
+    if not deleted_manual and not deleted_upgrade:
+        raise HTTPException(404, '下载队列中未找到该任务')
+    return {
+        'deleted_id': item_id,
+        'queue_type': 'upgrade' if deleted_upgrade else 'manual',
+    }
+
+
+@router.delete('/api/v1/music/downloads')
+def clear_download_queues(scope: str = Query('completed', pattern='^(completed|all)$')):
+    """批量清理下载队列：scope=completed 仅删已完成/失败项，scope=all 清空并中止全部队列（不影响 /mp3 正式曲库）。"""
+    removed_manual = DOWNLOADS.clear(scope=scope)
+    for did in removed_manual:
+        (tmp_dir() / f'{did}.part').unlink(missing_ok=True)
+
+    removed_upgrade = 0
+    with connect() as conn, conn.cursor() as cur:
+        if scope == 'all':
+            cur.execute(
+                'SELECT id, group_id FROM background_jobs WHERE kind=%s',
+                (UPGRADE_JOB_KIND,),
+            )
+            rows = cur.fetchall()
+            for r in rows:
+                DOWNLOADS.cancel_and_delete(f"upgrade-{r['id']}")
+                if r.get('group_id'):
+                    DOWNLOADS.cancel_and_delete(f"upgrade-{r['group_id']}")
+            cur.execute('DELETE FROM background_jobs WHERE kind=%s', (UPGRADE_JOB_KIND,))
+            removed_upgrade = cur.rowcount
+        else:
+            cur.execute(
+                "SELECT id, group_id FROM background_jobs WHERE kind=%s AND state IN ('completed','failed')",
+                (UPGRADE_JOB_KIND,),
+            )
+            rows = cur.fetchall()
+            for r in rows:
+                DOWNLOADS.cancel_and_delete(f"upgrade-{r['id']}")
+            cur.execute(
+                "DELETE FROM background_jobs WHERE kind=%s AND state IN ('completed','failed')",
+                (UPGRADE_JOB_KIND,),
+            )
+            removed_upgrade = cur.rowcount
+        conn.commit()
+    return {
+        'scope': scope,
+        'deleted_manual': len(removed_manual),
+        'deleted_upgrade': removed_upgrade,
+        'deleted_total': len(removed_manual) + removed_upgrade,
+    }
 
 
 @router.get('/api/v1/music/downloads/{download_id}/progress')
@@ -1948,6 +2277,9 @@ def update_local_track(track_id: str, body: TrackMetadataUpdate):
                     idx_fields['title_pinyin'], idx_fields['title_initials'], idx_fields['artist_pinyin'], track_id,
                 ),
             )
+            # 若用户手动修正了歌名或歌手，允许原先自动下载歌词失败的曲目重新尝试一次
+            if row.get('lyric_source') == LYRIC_AUTO_FAILED_SOURCE and not (row.get('lyric_text') or '').strip():
+                cur.execute('UPDATE music_tracks SET lyric_source=%s WHERE id=%s', ('', track_id))
         else:
             cur.execute(
                 'UPDATE music_tracks SET title=%s, artist=%s, album=%s, favorite=%s, tags=%s, note=%s WHERE id=%s',
@@ -2216,20 +2548,63 @@ def serve_local_audio(track_id: str, download: int = Query(0, ge=0, le=1)):
 
 
 @router.get('/api/v1/music/library/{track_id}/lyric')
-def get_local_lyric(track_id: str):
-    """读取本地曲库曲目的 .lrc 歌词文件内容（无 .lrc 时回退内嵌/索引歌词）。"""
+async def get_local_lyric(track_id: str, auto_fetch: int = Query(0, ge=0, le=1)):
+    """读取本地曲库曲目的 .lrc 或内嵌歌词；当 auto_fetch=1 且无歌词时自动在线下载一次并持久化，失败则标记 auto_failed 不再重试。"""
     with connect() as conn, conn.cursor() as cur:
         row = _get_track_or_404(cur, track_id)
     if row.get('lyric_rel_path'):
         lrc_path = resolve_mp3_path(row['lyric_rel_path'])
         if lrc_path.is_file():
-            return {'lyric': _read_lrc_text_file(lrc_path), 'lyric_file': row['lyric_rel_path']}
+            return {'lyric': _read_lrc_text_file(lrc_path), 'lyric_file': row['lyric_rel_path'], 'auto_fetched': False, 'auto_fetch_failed': False}
     audio_path = resolve_mp3_path(row['rel_path'])
     if audio_path.is_file():
         meta = extract_audio_metadata(audio_path, row['rel_path'])
         if meta['lrc_content']:
-            return {'lyric': meta['lrc_content'], 'lyric_file': meta['lyric_rel_path']}
-    return {'lyric': row.get('lyric_text') or '', 'lyric_file': None}
+            return {'lyric': meta['lrc_content'], 'lyric_file': meta['lyric_rel_path'], 'auto_fetched': False, 'auto_fetch_failed': False}
+    existing_text = str(row.get('lyric_text') or '').strip()
+    if existing_text:
+        return {'lyric': existing_text, 'lyric_file': None, 'auto_fetched': False, 'auto_fetch_failed': False}
+
+    already_failed = (row.get('lyric_source') == LYRIC_AUTO_FAILED_SOURCE)
+    if not auto_fetch or already_failed or not audio_path.is_file():
+        return {'lyric': '', 'lyric_file': None, 'auto_fetched': False, 'auto_fetch_failed': already_failed}
+
+    # 无歌词时自动尝试免登录下载一次；失败则永久写入 lyric_source='auto_failed' 不再继续重试
+    lock = _get_lyric_fetch_lock(track_id)
+    if not lock.acquire(blocking=False):
+        return {'lyric': '', 'lyric_file': None, 'auto_fetched': False, 'auto_fetch_failed': False}
+    try:
+        try:
+            lrc, provider = await online_fetch_lyric(row.get('title') or '', row.get('artist') or '')
+        except Exception:
+            lrc, provider = '', ''
+        if lrc:
+            lrc_path = audio_path.with_suffix('.lrc')
+            _atomic_write_bytes(lrc_path, lrc.encode('utf-8'), tmp_dir())
+            with connect() as conn, conn.cursor() as cur:
+                updated = upsert_track_from_file(
+                    cur,
+                    audio_path,
+                    row['rel_path'],
+                    source=row['source'],
+                    override_lyric_source=provider or 'online',
+                    preserve_user_meta=True,
+                    replace_track_id=track_id,
+                )
+                conn.commit()
+            return {
+                'lyric': lrc,
+                'lyric_file': updated.get('lyric_rel_path'),
+                'auto_fetched': True,
+                'auto_fetch_failed': False,
+                'provider': provider or 'online',
+            }
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute('UPDATE music_tracks SET lyric_source=%s WHERE id=%s', (LYRIC_AUTO_FAILED_SOURCE, track_id))
+            conn.commit()
+        return {'lyric': '', 'lyric_file': None, 'auto_fetched': False, 'auto_fetch_failed': True}
+    finally:
+        lock.release()
 
 
 @router.put('/api/v1/music/library/{track_id}/lyric')
@@ -2690,6 +3065,9 @@ def process_quality_upgrade_job(payload: dict[str, Any]) -> dict[str, Any]:
 
     try:
         for cand in higher_cands[:4]:
+            if DOWNLOADS.is_cancelled(progress_key) or DOWNLOADS.is_cancelled(f'upgrade-{track_id}'):
+                part_path.unlink(missing_ok=True)
+                return {'status': 'skipped', 'track_id': track_id, 'reason': '任务已在下载管理中被删除'}
             cand_ext = str(cand.get('ext') or 'flac').lower().lstrip('.')
             DOWNLOADS.update(
                 progress_key,
@@ -2705,9 +3083,12 @@ def process_quality_upgrade_job(payload: dict[str, Any]) -> dict[str, Any]:
                     cand,
                     part_path,
                     on_progress=lambda d, t, sp: DOWNLOADS.update(progress_key, downloaded=d, total=t, speed=sp),
+                    should_cancel=lambda: DOWNLOADS.is_cancelled(progress_key) or DOWNLOADS.is_cancelled(f'upgrade-{track_id}'),
                 )
             except Exception as exc:
                 part_path.unlink(missing_ok=True)
+                if DOWNLOADS.is_cancelled(progress_key) or DOWNLOADS.is_cancelled(f'upgrade-{track_id}'):
+                    return {'status': 'skipped', 'track_id': track_id, 'reason': '任务已在下载管理中被删除'}
                 reject_reasons.append(f'{cand.get("source_short", "online")}下载失败:{str(exc)[:80]}')
                 continue
 
@@ -2721,6 +3102,10 @@ def process_quality_upgrade_job(payload: dict[str, Any]) -> dict[str, Any]:
             chosen_meta = meta
             done_bytes = done
             break
+
+        if DOWNLOADS.is_cancelled(progress_key) or DOWNLOADS.is_cancelled(f'upgrade-{track_id}'):
+            part_path.unlink(missing_ok=True)
+            return {'status': 'skipped', 'track_id': track_id, 'reason': '任务已在下载管理中被删除'}
 
         if not chosen or done_bytes <= 0:
             DOWNLOADS.update(progress_key, status='done', stage='no_higher_quality', name=title, downloaded=0, total=0, speed=0)

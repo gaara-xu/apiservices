@@ -38,9 +38,13 @@ const state = {
   currentTrack: null,
   lyricLines: [],
   activeLyricIdx: -1,
+  lyricLoading: false,
+  lyricFetchFailedKeys: new Set(),
   searchES: null,
   dlCount: 0,
   activeUpgradeCount: 0,
+  downloadQueueItems: [],
+  downloadFilter: 'all',
   upgradePollTimer: null,
   seenUpgradedJobs: new Set(),
   upgradeJobs: [],
@@ -342,10 +346,11 @@ async function loadAndPlayTrack(track, seekSec = null) {
         track.raw.last_played_at = stat.last_played_at;
       }
       if (stat.upgrade_state === 'queued' || stat.upgrade_state === 'running') {
-        pollQualityUpgrades(true);
+        refreshDownloadQueues(true);
       }
     }).catch(() => {});
   }
+  renderBottomLyricBar(-1);
   await loadLyricsForTrack(track);
 }
 
@@ -388,32 +393,121 @@ function stepTrack(dir, fromEnded = false) {
 }
 
 /**
- * 为当前播放曲目读取并渲染纯歌词视图。
+ * 更新页面最下方常驻双行实时歌词条（播放歌曲时展示最近两句同步歌词）。
+ */
+function renderBottomLyricBar(activeIdx = state.activeLyricIdx) {
+  const bar = $('#bottomLyricBar');
+  const el1 = $('#bottomLyric1');
+  const el2 = $('#bottomLyric2');
+  if (!bar || !el1 || !el2) return;
+
+  const track = state.currentTrack;
+  if (!track) {
+    bar.hidden = true;
+    document.body.classList.remove('has-bottom-lyric');
+    el1.textContent = '';
+    el2.textContent = '';
+    return;
+  }
+  bar.hidden = false;
+  document.body.classList.add('has-bottom-lyric');
+  el1.classList.remove('active');
+  el2.classList.remove('active');
+
+  if (state.lyricLoading) {
+    el1.textContent = '正在自动匹配歌词…';
+    el2.textContent = `${track.title}${track.artist ? ' · ' + track.artist : ''}`;
+    return;
+  }
+  const lines = state.lyricLines || [];
+  if (!lines.length) {
+    el1.textContent = `暂无歌词 · ${track.title}`;
+    el2.textContent = track.artist || '';
+    return;
+  }
+
+  // 无时间轴纯文本歌词：展示前两句
+  if (lines[0].time === null) {
+    el1.textContent = lines[0]?.text || '';
+    el2.textContent = lines[1]?.text || '';
+    el1.classList.add('active');
+    return;
+  }
+
+  // 有时间轴 LRC：前奏期显示第 1、2 句；播放中始终显示当前句 + 下一句；末句时显示上一句 + 高亮末句
+  if (activeIdx < 0) {
+    el1.textContent = lines[0]?.text || '';
+    el2.textContent = lines[1]?.text || '';
+    return;
+  }
+  if (activeIdx < lines.length - 1) {
+    el1.textContent = lines[activeIdx]?.text || '';
+    el2.textContent = lines[activeIdx + 1]?.text || '';
+    el1.classList.add('active');
+  } else if (lines.length >= 2) {
+    el1.textContent = lines[activeIdx - 1]?.text || '';
+    el2.textContent = lines[activeIdx]?.text || '';
+    el2.classList.add('active');
+  } else {
+    el1.textContent = lines[activeIdx]?.text || '';
+    el2.textContent = '';
+    el1.classList.add('active');
+  }
+}
+
+/**
+ * 为当前播放曲目读取并渲染纯歌词视图与最下方双行歌词条；缺失歌词时自动下载一次，失败则不再重试。
  */
 async function loadLyricsForTrack(track) {
   state.lyricLines = [];
   state.activeLyricIdx = -1;
+  state.lyricLoading = true;
+  renderBottomLyricBar(-1);
   const box = $('#stageLyrics');
   box.innerHTML = '<div class="lyric-empty">正在读取歌词…</div>';
   let raw = '';
+  let autoFetched = false;
+  let autoFetchFailed = false;
+  const alreadyFailed = state.lyricFetchFailedKeys.has(track.key);
   try {
     if (track.kind === 'local') {
       raw = track.lyricText || '';
     } else if (track.lyricUrl) {
-      const resp = await fetch(track.lyricUrl, { cache: 'no-store' });
-      if (resp.ok) {
-        const data = await resp.json();
-        raw = data.lyric || '';
+      let fetchUrl = track.lyricUrl;
+      if ((track.kind === 'library' || track.kind === 'online') && !alreadyFailed) {
+        fetchUrl += (fetchUrl.includes('?') ? '&' : '?') + 'auto_fetch=1';
+      }
+      if (!(track.kind === 'chart' && alreadyFailed)) {
+        const resp = await fetch(fetchUrl, { cache: 'no-store' });
+        if (resp.ok) {
+          const data = await resp.json();
+          raw = data.lyric || '';
+          autoFetched = !!data.auto_fetched;
+          autoFetchFailed = !!data.auto_fetch_failed;
+        }
       }
     }
   } catch {
     raw = '';
+    autoFetchFailed = true;
   }
   if (state.currentTrack?.key !== track.key) return;
+  state.lyricLoading = false;
   state.lyricLines = parseLRC(raw);
   if (!state.lyricLines.length) {
-    box.innerHTML = '<div class="lyric-empty">暂无同步歌词（本地曲目可点击左侧“在线补歌词”或“编辑/上传歌词”）</div>';
+    if (autoFetchFailed || (!raw && track.kind !== 'local')) {
+      state.lyricFetchFailedKeys.add(track.key);
+    }
+    box.innerHTML = '<div class="lyric-empty">暂无同步歌词（自动下载未匹配，已停止重复尝试；本地曲目可右键手动补词或导入 .lrc）</div>';
+    renderBottomLyricBar(-1);
     return;
+  }
+  state.lyricFetchFailedKeys.delete(track.key);
+  if (autoFetched && track.kind === 'library') {
+    if (track.raw) track.raw.has_lyric = true;
+    showToast(`已自动下载并保存歌词：${track.title}`);
+    if (state.view === 'library') refreshLibrary($('#searchInput').value);
+    else if (state.view === 'playlist' && state.activePlaylistId) loadPlaylistTracks(state.activePlaylistId, $('#searchInput').value);
   }
   box.innerHTML = '';
   state.lyricLines.forEach((line, idx) => {
@@ -433,10 +527,13 @@ async function loadLyricsForTrack(track) {
 }
 
 /**
- * 随音频播放进度高亮并平滑居中滚动当前歌词行。
+ * 随音频播放进度高亮并平滑居中滚动当前歌词行，同时刷新最下方双行实时歌词条。
  */
 function syncActiveLyric(currentSec, force = false) {
-  if (!state.lyricLines.length || state.lyricLines[0].time === null) return;
+  if (!state.lyricLines.length || state.lyricLines[0].time === null) {
+    if (force) renderBottomLyricBar(-1);
+    return;
+  }
   let idx = -1;
   for (let i = 0; i < state.lyricLines.length; i++) {
     if (state.lyricLines[i].time <= currentSec + 0.18) idx = i;
@@ -444,6 +541,7 @@ function syncActiveLyric(currentSec, force = false) {
   }
   if (!force && idx === state.activeLyricIdx) return;
   state.activeLyricIdx = idx;
+  renderBottomLyricBar(idx);
   const box = $('#stageLyrics');
   box.querySelectorAll('.lrc-line.active').forEach((el) => el.classList.remove('active'));
   const target = box.querySelector(`.lrc-line[data-idx="${idx}"]`);
@@ -782,7 +880,7 @@ async function triggerTrackQualityUpgrade(track) {
     const res = await apiFetch(`/library/${track.id}/upgrade-quality?force=true`, { method: 'POST' });
     showToast(res.message || `已加入后台高品查找队列：${track.title}`);
     if (res.upgrade_state === 'queued' || res.upgrade_state === 'running') {
-      pollQualityUpgrades(true);
+      refreshDownloadQueues(true);
     }
   } catch (err) {
     showToast('触发高品升级失败：' + err.message);
@@ -1021,91 +1119,237 @@ function buildContextTargetFromPlayable(track, extra = {}) {
 }
 
 /**
- * 同步更新底部“下载”角标数字（手动下载计数 + 活跃后台高品升级任务数）。
+ * 同步更新左侧“下载管理”与底部“下载”角标数字（统一基于服务端全部下载队列）。
  */
 function updateDownloadBadgeCount() {
-  $('#dlCount').textContent = String(state.dlCount + state.activeUpgradeCount);
+  const total = state.downloadQueueItems.length;
+  const active = state.downloadQueueItems.filter((it) => ['pending', 'searching', 'downloading'].includes(it.status)).length;
+  state.activeUpgradeCount = active;
+  $('#dlCount').textContent = String(active || total);
+  const navBadge = $('#downloadNavBadge');
+  if (navBadge) navBadge.textContent = String(total);
 }
 
 /**
- * 渲染右侧下载抽屉中的“MP3 自动高品升级队列”持久化任务列表。
+ * 筛选当前下载管理视图应展示的队列任务列表。
  */
-function renderUpgradeQueueDrawer() {
-  const head = $('#upgradeQueueHead');
-  const ul = $('#upgradeList');
-  const badge = $('#upgradeQueueBadge');
-  if (!head || !ul) return;
-  const jobs = state.upgradeJobs || [];
-  const hasJobs = jobs.length > 0;
-  head.hidden = !hasJobs;
-  ul.hidden = !hasJobs;
-  if (badge) badge.textContent = String(state.activeUpgradeCount || jobs.length);
-  if (!hasJobs) return;
-
-  const stageLabel = (job) => {
-    if (job.state === 'failed') return '升级失败';
-    if (job.state === 'pending') return '排队等待';
-    if (job.stage === 'searching' || job.state === 'running') {
-      if (job.stage === 'downloading') return '下载替换中';
-      return '寻源高品中';
+function getFilteredDownloadItems() {
+  let items = state.downloadQueueItems || [];
+  const f = state.downloadFilter || 'all';
+  if (f === 'active') items = items.filter((it) => ['pending', 'searching', 'downloading'].includes(it.status));
+  else if (f === 'done') items = items.filter((it) => it.status === 'done' || it.status === 'error');
+  else if (f === 'manual') items = items.filter((it) => it.queue_type !== 'upgrade');
+  else if (f === 'upgrade') items = items.filter((it) => it.queue_type === 'upgrade');
+  if (state.view === 'downloads') {
+    const q = ($('#searchInput')?.value || '').trim().toLowerCase();
+    if (q) {
+      items = items.filter((it) => `${it.title} ${it.artist} ${it.name} ${it.stage_text}`.toLowerCase().includes(q));
     }
-    const st = job.result?.status;
-    if (st === 'upgraded') return `已升 ${(job.result.new_ext || 'FLAC').toUpperCase()}`;
-    if (st === 'no_higher_quality') return '暂无更高音质';
-    if (st === 'already_upgraded') return '已是高音质';
-    if (st === 'skipped') return '已跳过';
-    return '已完成';
-  };
+  }
+  return items;
+}
 
+/**
+ * 删除单条下载队列任务（若进行中立即中止并清理临时文件，不删除已入库曲目）。
+ */
+async function deleteDownloadItem(item) {
+  try {
+    await apiFetch(`/downloads/${encodeURIComponent(item.id)}?queue_type=${encodeURIComponent(item.queue_type || '')}`, {
+      method: 'DELETE',
+    });
+    state.downloadQueueItems = state.downloadQueueItems.filter((x) => !(x.id === item.id && x.queue_type === item.queue_type));
+    updateDownloadBadgeCount();
+    renderDownloadDrawer();
+    if (state.view === 'downloads') renderDownloadsPage();
+    showToast(`已从下载队列删除：${item.title || item.name}`);
+  } catch (err) {
+    showToast('删除队列任务失败：' + err.message);
+  }
+}
+
+/**
+ * 批量清理下载队列（scope=completed 清已完成/失败，scope=all 清空并中止全部队列）。
+ */
+async function clearDownloadQueue(scope = 'completed') {
+  if (scope === 'all') {
+    const ok = await confirmDialog('清空全部下载队列', '确定清空所有下载与高品升级队列吗？\n正在进行的任务会立即中止，已存入 /mp3 的正式曲库文件不受影响。');
+    if (!ok) return;
+  }
+  try {
+    const res = await apiFetch(`/downloads?scope=${encodeURIComponent(scope)}`, { method: 'DELETE' });
+    showToast(res.deleted_total ? `已清理 ${res.deleted_total} 条下载队列记录` : '当前没有可清理的队列记录');
+    await refreshDownloadQueues(false);
+  } catch (err) {
+    showToast('清理下载队列失败：' + err.message);
+  }
+}
+
+/**
+ * 渲染右侧快捷抽屉中的全部下载队列（每条支持直接删除）。
+ */
+function renderDownloadDrawer() {
+  const ul = $('#dlList');
+  if (!ul) return;
+  const items = state.downloadQueueItems || [];
   ul.innerHTML = '';
-  jobs.slice(0, 15).forEach((job) => {
+  if (!items.length) {
+    ul.innerHTML = '<li style="padding:20px;text-align:center;color:var(--muted-2);font-size:13px">暂无下载或升级任务</li>';
+    return;
+  }
+  items.slice(0, 30).forEach((item) => {
     const li = document.createElement('li');
     li.className = 'drawer-item';
-    const pct = job.state === 'completed' ? 100 : (job.total ? Math.min(100, (job.downloaded / job.total) * 100) : (job.state === 'running' ? 25 : 8));
-    const subLeft = job.result?.status === 'upgraded'
-      ? `旧 MP3 已删 · ${fmtBytes(job.result.new_size_bytes)}`
-      : (job.downloaded ? `${fmtBytes(job.downloaded)}${job.total ? ' / ' + fmtBytes(job.total) : ''}` : (job.artist || '后台队列'));
-    const subRight = job.speed ? `${fmtBytes(job.speed)}/s` : (job.result?.source || (job.error ? String(job.error).slice(0, 18) : ''));
+    const isActive = ['pending', 'searching', 'downloading'].includes(item.status);
+    const pct = item.status === 'done'
+      ? 100
+      : (item.total ? Math.min(100, (item.downloaded / item.total) * 100) : (isActive ? 18 : 0));
+    const leftText = item.downloaded
+      ? `${fmtBytes(item.downloaded)}${item.total && item.total !== item.downloaded ? ' / ' + fmtBytes(item.total) : ''}`
+      : item.queue_label;
+    const rightHtml = item.status === 'done' && item.download_url
+      ? `<a href="${esc(item.download_url)}" download>存到本机</a>`
+      : esc(item.speed ? `${fmtBytes(item.speed)}/s` : item.queue_label);
     li.innerHTML = `
-      <div class="drawer-row"><span class="drawer-name">${esc(job.title || 'MP3 升级任务')}</span><span class="drawer-sub">${esc(stageLabel(job))}</span></div>
+      <div class="drawer-row">
+        <span class="drawer-name" title="${esc(item.title)}">${esc(item.title)}</span>
+        <div style="display:flex;align-items:center;gap:6px;flex:none">
+          <span class="drawer-sub">${esc(item.stage_text)}</span>
+          <button type="button" class="mini-btn dl-del-btn" title="从队列删除">✕</button>
+        </div>
+      </div>
       <div class="dl-bar"><i style="width:${pct}%"></i></div>
-      <div class="drawer-row"><span class="drawer-sub">${esc(subLeft)}</span><span class="drawer-sub">${esc(subRight)}</span></div>
+      <div class="drawer-row"><span class="drawer-sub">${esc(leftText)}</span><span class="drawer-sub">${rightHtml}</span></div>
     `;
+    li.querySelector('.dl-del-btn').onclick = (e) => {
+      e.stopPropagation();
+      deleteDownloadItem(item);
+    };
+    li.oncontextmenu = (e) => openDownloadItemContextMenu(e, item, li);
     ul.appendChild(li);
   });
 }
 
 /**
- * 轮询共用持久后台队列中的 MP3 高品自动升级状态，完成替换时提示并自动刷新曲库/歌单展示。
+ * 渲染主工作区“下载管理”页面的完整队列列表与操作按钮。
  */
-async function pollQualityUpgrades(isActiveTrigger = false) {
+function renderDownloadsPage() {
+  const ul = $('#dlManageList');
+  const empty = $('#emptyState');
+  if (!ul) return;
+  const all = state.downloadQueueItems || [];
+  const filtered = getFilteredDownloadItems();
+  const activeCount = all.filter((it) => ['pending', 'searching', 'downloading'].includes(it.status)).length;
+  $('#downloadsStatus').textContent = `共 ${all.length} 条任务 · 进行中 ${activeCount} 条 · 删除仅移出队列，不影响 /mp3 已入库音乐`;
+
+  ul.innerHTML = '';
+  empty.hidden = filtered.length > 0;
+  if (!filtered.length) {
+    $('#emptyTitle').textContent = all.length ? '当前筛选条件下没有下载任务' : '下载队列为空';
+    $('#emptySub').textContent = '在首页榜单/在线搜索右键下载或添加收藏夹，或播放 MP3 触发后台自动高品升级后，所有队列都会统一汇总在这里供查看与删除。';
+    return;
+  }
+
+  filtered.forEach((item, idx) => {
+    const li = document.createElement('li');
+    li.className = 'dl-manage-row';
+    const isActive = ['pending', 'searching', 'downloading'].includes(item.status);
+    const pct = item.status === 'done'
+      ? 100
+      : (item.total ? Math.min(100, (item.downloaded / item.total) * 100) : (isActive ? 18 : 0));
+    const qTagClass = item.queue_type === 'upgrade' ? 'tag lossless' : 'tag cn';
+    const extTag = item.ext ? `<span class="tag">${esc(item.ext.toUpperCase())}</span>` : '';
+    const subParts = [item.artist || '', item.updated_at || item.created_at || ''].filter(Boolean).join(' · ');
+    const progText = item.downloaded
+      ? `${fmtBytes(item.downloaded)}${item.total && item.total !== item.downloaded ? ' / ' + fmtBytes(item.total) : ''}${item.speed ? ' · ' + fmtBytes(item.speed) + '/s' : ''}`
+      : (isActive ? '处理中…' : '—');
+    const stateCls = item.status === 'done' ? ' done' : (item.status === 'error' ? ' error' : '');
+
+    li.innerHTML = `
+      <span class="track-idx">${idx + 1}</span>
+      <div class="dl-manage-main">
+        <div class="dl-manage-title">
+          <span class="name-text" title="${esc(item.title)}">${esc(item.title)}</span>
+          <span class="${qTagClass}">${esc(item.queue_label)}</span>
+          ${extTag}
+        </div>
+        <div class="dl-manage-sub" title="${esc(subParts)}">${esc(subParts || item.name)}</div>
+      </div>
+      <div class="dl-manage-prog">
+        <div class="dl-bar"><i style="width:${pct}%"></i></div>
+        <div class="dl-manage-sub">${esc(progText)}</div>
+      </div>
+      <div class="dl-manage-state${stateCls}" title="${esc(item.stage_text)}">${esc(item.stage_text)}</div>
+      <div class="dl-manage-actions">
+        ${item.status === 'done' && item.download_url ? `<a class="act-btn" href="${esc(item.download_url)}" download>存到本机</a>` : ''}
+        <button type="button" class="act-btn danger dl-row-del">${isActive ? '取消并删除' : '删除'}</button>
+      </div>
+    `;
+    li.querySelector('.dl-row-del').onclick = () => deleteDownloadItem(item);
+    li.oncontextmenu = (e) => openDownloadItemContextMenu(e, item, li);
+    ul.appendChild(li);
+  });
+}
+
+/**
+ * 弹出下载队列条目的右键菜单（存到本机 / 删除队列任务）。
+ */
+function openDownloadItemContextMenu(ev, item, rowEl) {
+  const isActive = ['pending', 'searching', 'downloading'].includes(item.status);
+  const menuItems = [];
+  if (item.status === 'done' && item.download_url) {
+    menuItems.push({
+      label: '↓ 保存音频到本机',
+      onClick: () => {
+        const a = document.createElement('a');
+        a.href = item.download_url;
+        a.download = '';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      },
+    });
+    menuItems.push({ sep: true });
+  }
+  menuItems.push({
+    label: isActive ? '✕ 取消下载并从队列删除' : '✕ 从下载队列删除',
+    danger: true,
+    onClick: () => deleteDownloadItem(item),
+  });
+  showCustomContextMenu(ev, { header: item.title || item.name, rowEl, items: menuItems });
+}
+
+/**
+ * 统一拉取服务端全部下载队列（手动/榜单下载 + MySQL 持久 MP3 高品升级队列），自动刷新页面与抽屉并在升级完成时提示。
+ */
+async function refreshDownloadQueues(isActiveTrigger = false) {
   clearTimeout(state.upgradePollTimer);
   state.upgradePollTimer = null;
   try {
-    const data = await apiFetch('/upgrades?limit=20');
+    const data = await apiFetch('/downloads?limit=150');
     const items = data.items || [];
-    state.upgradeJobs = items;
-    state.activeUpgradeCount = Number(data.active_count || 0);
+    state.downloadQueueItems = items;
+    state.upgradeJobs = items.filter((it) => it.queue_type === 'upgrade');
     updateDownloadBadgeCount();
-    renderUpgradeQueueDrawer();
+    renderDownloadDrawer();
+    if (state.view === 'downloads') renderDownloadsPage();
 
-    let newlyUpgraded = [];
-    for (const job of items) {
-      if (job.state === 'completed' && job.result?.status === 'upgraded') {
-        if (!state.seenUpgradedJobs.has(job.job_id)) {
-          state.seenUpgradedJobs.add(job.job_id);
-          if (isActiveTrigger) newlyUpgraded.push(job);
+    // 检测新完成的 MP3 自动高品升级任务，弹出提示并同步刷新列表与播放标签
+    const newlyUpgraded = [];
+    for (const item of state.upgradeJobs) {
+      if (item.status === 'done' && item.upgraded) {
+        if (!state.seenUpgradedJobs.has(item.id)) {
+          state.seenUpgradedJobs.add(item.id);
+          if (isActiveTrigger) newlyUpgraded.push(item);
         }
       }
     }
     if (newlyUpgraded.length) {
       const latest = newlyUpgraded[0];
-      const extUpper = String(latest.result.new_ext || 'FLAC').toUpperCase();
-      showToast(`已自动升级为 ${extUpper} 并删除旧 MP3：${latest.result.title || latest.title}`);
-      // 同步更新队列与当前播放曲目展示标签，不打断正在播放的音频流
+      const extUpper = String(latest.ext || 'FLAC').toUpperCase();
+      showToast(`已自动升级为 ${extUpper} 并删除旧 MP3：${latest.title}`);
       newlyUpgraded.forEach((job) => {
         const tid = job.track_id;
-        const newExt = String(job.result.new_ext || 'flac').toLowerCase();
+        const newExt = String(job.ext || 'flac').toLowerCase();
         const isLossless = ['flac', 'wav', 'alac', 'ape'].includes(newExt);
         state.queue.forEach((qTrack) => {
           if (qTrack.kind === 'library' && qTrack.id === tid) {
@@ -1114,7 +1358,7 @@ async function pollQualityUpgrades(isActiveTrigger = false) {
             if (qTrack.raw) {
               qTrack.raw.ext = newExt;
               qTrack.raw.lossless = isLossless;
-              qTrack.raw.file = job.result.new_rel_path || qTrack.raw.file;
+              qTrack.raw.file = job.name || qTrack.raw.file;
             }
           }
         });
@@ -1134,11 +1378,12 @@ async function pollQualityUpgrades(isActiveTrigger = false) {
       }
     }
 
-    if (state.activeUpgradeCount > 0) {
-      state.upgradePollTimer = setTimeout(() => pollQualityUpgrades(true), 3000);
+    const activeCount = Number(data.active_count || 0);
+    if (activeCount > 0 || state.view === 'downloads' || !$('#dlDrawer').hidden) {
+      state.upgradePollTimer = setTimeout(() => refreshDownloadQueues(true), activeCount > 0 ? 1800 : 5000);
     }
   } catch {
-    // 忽略后台队列轮询的偶发网络波动
+    // 忽略偶发网络波动
   }
 }
 
@@ -1414,63 +1659,38 @@ function renderLyricCandidates() {
  * ========================================================================= */
 
 /**
- * 订阅后台下载任务 SSE 进度并展示在右侧下载抽屉。
+ * 订阅后台下载任务 SSE 进度并同步刷新统一“下载管理”与右侧抽屉。
  */
 function watchDownloadTask(downloadId, songLabel, options = {}) {
   state.dlCount += 1;
-  updateDownloadBadgeCount();
-  const li = document.createElement('li');
-  li.className = 'drawer-item';
-  li.innerHTML = `
-    <div class="drawer-row"><span class="drawer-name">${esc(songLabel)}</span><span class="drawer-sub dl-state">准备中…</span></div>
-    <div class="dl-bar"><i></i></div>
-    <div class="drawer-row"><span class="drawer-sub dl-bytes">0 MB</span><span class="drawer-sub dl-speed"></span></div>
-  `;
-  $('#dlList').prepend(li);
   showToast(options.collectAction ? `正在下载并加入收藏夹：${songLabel}` : `开始按最高音质下载至 110：${songLabel}`);
+  refreshDownloadQueues(true);
 
   const es = new EventSource(`${API}/downloads/${downloadId}/progress`);
   es.addEventListener('progress', (ev) => {
     const d = JSON.parse(ev.data);
-    const bar = li.querySelector('.dl-bar i');
-    const st = li.querySelector('.dl-state');
-    const by = li.querySelector('.dl-bytes');
-    const sp = li.querySelector('.dl-speed');
     if (d.status === 'error') {
-      st.textContent = '失败';
-      sp.textContent = (d.message || '').slice(0, 32);
       es.close();
       showToast('下载失败：' + (d.message || '未知错误'));
+      refreshDownloadQueues(true);
       return;
     }
-    const total = d.total || 0;
-    const done = d.downloaded || 0;
-    const pct = total ? Math.min(100, (done / total) * 100) : 12;
-    bar.style.width = `${pct}%`;
-    by.textContent = fmtBytes(done) + (total ? ` / ${fmtBytes(total)}` : '');
-    sp.textContent = d.speed ? `${fmtBytes(d.speed)}/s` : '';
-    if (d.status === 'downloading') st.textContent = '下载中';
     if (d.status === 'done') {
-      bar.style.width = '100%';
-      if (d.duplicate) {
-        st.textContent = '曲库已有';
-      } else if (d.upgraded) {
-        st.textContent = d.ext ? `已升级(${d.ext.toUpperCase()})` : '已升级音质';
-      } else {
-        st.textContent = d.ext ? `已存(${d.ext.toUpperCase()})` : '已存入 /mp3';
-      }
-      sp.innerHTML = `<a href="${esc(d.download_url)}" download>存到本机</a>`;
       es.close();
       if (d.duplicate) {
         showToast(options.collectAction ? `曲库已存在，已更新收藏夹指向关系：${d.name || songLabel}` : `曲库已存在唯一文件：${d.name || songLabel}`);
       } else {
         showToast(options.collectAction ? `已下载并添加至收藏夹：${d.name || songLabel}` : `已保存至 110 曲库：${d.name || songLabel}`);
       }
+      refreshDownloadQueues(true);
       refreshLibrary(state.view === 'library' ? $('#searchInput').value : '');
       loadPlaylists();
     }
   });
-  es.onerror = () => es.close();
+  es.onerror = () => {
+    es.close();
+    refreshDownloadQueues(false);
+  };
 }
 
 /**
@@ -2006,6 +2226,7 @@ function switchView(view, playlistId = null) {
   $('#libraryToolbar').hidden = view !== 'library';
   $('#localToolbar').hidden = view !== 'local';
   $('#playlistToolbar').hidden = view !== 'playlist';
+  $('#downloadsToolbar').hidden = view !== 'downloads';
   $('#localDropzone').hidden = view !== 'local';
 
   if (view === 'online') {
@@ -2025,6 +2246,12 @@ function switchView(view, playlistId = null) {
     $('#viewSubtitle').textContent = 'Windows / Mac 本机文件零上传播放 · 自动配对同名 .lrc';
     $('#searchInput').placeholder = '搜索本机已导入的歌名或歌词片段…';
     $('#searchSubmitBtn').textContent = '筛选';
+  } else if (view === 'downloads') {
+    $('#viewTitle').textContent = '下载管理';
+    $('#viewSubtitle').textContent = '统一展示所有手动/榜单下载任务与 MP3 后台自动高品升级队列，支持单条删除与批量清理';
+    $('#searchInput').placeholder = '在下载队列中按歌名/歌手筛选…';
+    $('#searchSubmitBtn').textContent = '刷新';
+    refreshDownloadQueues(false);
   } else if (view === 'playlist') {
     $('#searchInput').placeholder = '在当前歌单内模糊搜索歌名或歌词…';
     $('#searchSubmitBtn').textContent = '筛选';
@@ -2043,15 +2270,23 @@ function renderCurrentViewList() {
   const head = $('#trackHead');
   const empty = $('#emptyState');
   const chartsBox = $('#chartsSection');
+  const dlBox = $('#downloadsSection');
   ul.innerHTML = '';
 
   const showCharts = state.view === 'online' && !state.onlineSearchActive;
+  const showDownloads = state.view === 'downloads';
   if (chartsBox) chartsBox.hidden = !showCharts;
+  if (dlBox) dlBox.hidden = !showDownloads;
   $('#backToChartsBtn').hidden = !(state.view === 'online' && state.onlineSearchActive);
   if (showCharts) {
     head.hidden = true;
     empty.hidden = true;
     renderChartsGrid();
+    return;
+  }
+  if (showDownloads) {
+    head.hidden = true;
+    renderDownloadsPage();
     return;
   }
 
@@ -2389,6 +2624,7 @@ function initEvents() {
     }
     else if (state.view === 'library') refreshLibrary($('#searchInput').value);
     else if (state.view === 'local') renderCurrentViewList();
+    else if (state.view === 'downloads') refreshDownloadQueues(false);
     else if (state.view === 'playlist' && state.activePlaylistId) loadPlaylistTracks(state.activePlaylistId, $('#searchInput').value);
   });
   $('#backToChartsBtn').onclick = () => {
@@ -2415,6 +2651,8 @@ function initEvents() {
       }, 220);
     } else if (state.view === 'local') {
       renderCurrentViewList();
+    } else if (state.view === 'downloads') {
+      renderDownloadsPage();
     }
   });
   $('#clearSearchBtn').onclick = () => {
@@ -2423,6 +2661,7 @@ function initEvents() {
     if (state.view === 'online') $('#backToChartsBtn').click();
     else if (state.view === 'library') refreshLibrary('');
     else if (state.view === 'local') renderCurrentViewList();
+    else if (state.view === 'downloads') renderDownloadsPage();
     else if (state.view === 'playlist' && state.activePlaylistId) loadPlaylistTracks(state.activePlaylistId, '');
   };
 
@@ -2673,10 +2912,28 @@ function initEvents() {
     }
   };
 
-  // 纯歌词页快捷操作
+  // 最下方双行实时歌词条与纯歌词页快捷操作
+  $('#bottomLyricBar').onclick = () => toggleLyricsStage();
   $('#toggleStageBtn').onclick = () => toggleLyricsStage();
   $('#lyricQuickBtn').onclick = () => toggleLyricsStage();
   $('#closeStageBtn').onclick = () => toggleLyricsStage(false);
+
+  // 下载管理视图筛选、刷新、清理与抽屉跳转按钮
+  document.querySelectorAll('[data-dl-filter]').forEach((btn) => {
+    btn.onclick = () => {
+      state.downloadFilter = btn.dataset.dlFilter;
+      document.querySelectorAll('[data-dl-filter]').forEach((b) => b.classList.toggle('active', b === btn));
+      renderDownloadsPage();
+    };
+  });
+  $('#refreshDownloadsBtn').onclick = () => refreshDownloadQueues(false);
+  $('#clearDoneDownloadsBtn').onclick = () => clearDownloadQueue('completed');
+  $('#clearAllDownloadsBtn').onclick = () => clearDownloadQueue('all');
+  $('#openDlManageBtn').onclick = () => {
+    $('#dlDrawer').hidden = true;
+    switchView('downloads');
+  };
+  $('#drawerClearDoneBtn').onclick = () => clearDownloadQueue('completed');
   $('#stageAddPlaylistBtn').onclick = () => {
     if (state.currentTrack?.kind === 'library') openAddToPlaylistDialog(state.currentTrack.raw);
   };
@@ -2727,7 +2984,7 @@ function initEvents() {
   $('#dlToggleBtn').onclick = () => {
     $('#queueDrawer').hidden = true;
     $('#dlDrawer').hidden = !$('#dlDrawer').hidden;
-    if (!$('#dlDrawer').hidden) pollQualityUpgrades(true);
+    if (!$('#dlDrawer').hidden) refreshDownloadQueues(true);
   };
   $('#closeDlBtn').onclick = () => { $('#dlDrawer').hidden = true; };
 
@@ -2790,6 +3047,7 @@ function initEvents() {
   };
   bindCurrentTrackContextMenu($('#toggleStageBtn'));
   bindCurrentTrackContextMenu($('.stage-info'));
+  bindCurrentTrackContextMenu($('#bottomLyricBar'));
 
   // 全局右键菜单自动收起（外部点击 / 滚动 / 缩放 / Esc）
   document.addEventListener('click', (e) => {
@@ -2824,7 +3082,7 @@ async function bootstrap() {
   setVolume(Number.isFinite(state.volume) ? state.volume : 0.8);
   initEvents();
   await Promise.all([loadSourcesMeta(), loadCharts(), refreshLibrary(''), loadPlaylists()]);
-  pollQualityUpgrades(false);
+  refreshDownloadQueues(false);
   renderQueueDrawer();
   renderCurrentViewList();
 }

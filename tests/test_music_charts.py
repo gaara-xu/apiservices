@@ -33,6 +33,9 @@ class MusicChartsTests(unittest.TestCase):
         self.state_root.mkdir(parents=True)
         self.fake_db = FakeMusicDB()
         music_charts._MEMORY_CACHE = None
+        music_charts._FAILED_CHART_LYRIC_KEYS.clear()
+        music_player.DOWNLOADS.clear('all')
+        music_player.DOWNLOADS._cancelled.clear()
         self.env_patch = mock.patch.dict(os.environ, {
             'MUSIC_MP3_DIR': str(self.mp3_root),
             'MUSIC_STATE_DIR': str(self.state_root),
@@ -46,6 +49,9 @@ class MusicChartsTests(unittest.TestCase):
 
     def tearDown(self):
         music_charts._MEMORY_CACHE = None
+        music_charts._FAILED_CHART_LYRIC_KEYS.clear()
+        music_player.DOWNLOADS.clear('all')
+        music_player.DOWNLOADS._cancelled.clear()
         self.stat_patch.stop()
         self.db_patch.stop()
         self.env_patch.stop()
@@ -141,7 +147,7 @@ class MusicChartsTests(unittest.TestCase):
             'quality_score': (2, -3_200_000),
         }]
 
-        def fake_dl(cand, part_path, on_progress=None):
+        def fake_dl(cand, part_path, on_progress=None, should_cancel=None):
             part_path.parent.mkdir(parents=True, exist_ok=True)
             part_path.write_bytes(b'LOW_BITRATE_MP3_STREAM')
             return len(b'LOW_BITRATE_MP3_STREAM')
@@ -222,7 +228,7 @@ class MusicChartsTests(unittest.TestCase):
         ]
         tried_urls = []
 
-        def fake_dl(cand, part_path, on_progress=None):
+        def fake_dl(cand, part_path, on_progress=None, should_cancel=None):
             tried_urls.append(cand['url'])
             if cand['ext'] == 'flac':
                 raise RuntimeError('FLAC 上游 403')
@@ -281,7 +287,7 @@ class MusicChartsTests(unittest.TestCase):
             'lyric': '[00:01.00]旧歌词\n', 'headers': {}, 'cookies': {}, 'match_score': 95.0, 'quality_score': (2, 4096),
         }]
         with mock.patch('app.music_player.resolve_best_quality_candidates', return_value=cand_mp3), \
-             mock.patch('app.music_player._stream_download_to_part', side_effect=lambda c, p, on_progress=None: (p.write_bytes(b'M' * 4096), 4096)[1]):
+             mock.patch('app.music_player._stream_download_to_part', side_effect=lambda c, p, on_progress=None, should_cancel=None: (p.write_bytes(b'M' * 4096), 4096)[1]):
             music_player._run_chart_download_task('dl-u1', hot_item, [pl['id']])
 
         rec1 = music_player.DOWNLOADS.get('dl-u1')
@@ -308,7 +314,7 @@ class MusicChartsTests(unittest.TestCase):
             'lyric': '[00:01.00]无损版歌词\n', 'headers': {}, 'cookies': {}, 'match_score': 95.0, 'quality_score': (4, 38_000_000),
         }]
         with mock.patch('app.music_player.resolve_best_quality_candidates', return_value=cand_flac), \
-             mock.patch('app.music_player._stream_download_to_part', side_effect=lambda c, p, on_progress=None: (p.write_bytes(b'F' * 8192), 8192)[1]):
+             mock.patch('app.music_player._stream_download_to_part', side_effect=lambda c, p, on_progress=None, should_cancel=None: (p.write_bytes(b'F' * 8192), 8192)[1]):
             music_player._run_chart_download_task('dl-u3', hot_item, [])
 
         rec3 = music_player.DOWNLOADS.get('dl-u3')
@@ -344,7 +350,7 @@ class MusicChartsTests(unittest.TestCase):
             'lyric': '[00:02.00]收藏测试歌词\n', 'headers': {}, 'cookies': {}, 'match_score': 95.0, 'quality_score': (2, 4096),
         }]
         with mock.patch('app.music_player.resolve_best_quality_candidates', return_value=cand_mp3), \
-             mock.patch('app.music_player._stream_download_to_part', side_effect=lambda c, p, on_progress=None: (p.write_bytes(b'A' * 4096), 4096)[1]):
+             mock.patch('app.music_player._stream_download_to_part', side_effect=lambda c, p, on_progress=None, should_cancel=None: (p.write_bytes(b'A' * 4096), 4096)[1]):
             music_player._run_chart_download_task('dl-fav-1', item, [pl1['id']], favorite=True, skip_if_exists=True)
 
         tid = music_player.DOWNLOADS.get('dl-fav-1')['track_id']
@@ -446,7 +452,7 @@ class MusicChartsTests(unittest.TestCase):
             },
         ]
 
-        def fake_stream(cand, part_path, on_progress=None):
+        def fake_stream(cand, part_path, on_progress=None, should_cancel=None):
             part_path.parent.mkdir(parents=True, exist_ok=True)
             data = b'CLIP' * 100 if 'clip30s' in cand['url'] else b'FLAC_REAL_AUDIO' * 400
             part_path.write_bytes(data)
@@ -538,19 +544,124 @@ class MusicChartsTests(unittest.TestCase):
         self.assertEqual(r_manual.json()['upgrade_state'], 'queued')
         self.assertEqual(len(self.fake_db.background_jobs), 2)
 
+    def test_auto_fetch_lyric_persists_on_success_and_never_retries_after_failure(self):
+        """无歌词播放时自动下载并持久化保存；下载失败后持久化标记 auto_failed，后续不再继续尝试。"""
+        # 1. 本地曲库无歌词 -> 自动下载成功，落盘 .lrc 并二次读取不再联网
+        r_ok = self.client.post(
+            '/api/v1/music/library/upload',
+            files=[('files', ('稻香 - 周杰伦.mp3', b'MP3_DATA' * 200, 'audio/mpeg'))],
+        )
+        tid_ok = r_ok.json()['items'][0]['id']
+        with mock.patch('app.music_player.online_fetch_lyric', return_value=('[00:01.00]对这个世界如果你有太多的抱怨\n[00:05.00]跌倒了就不敢继续往前走\n', 'netease')) as m_fetch_ok:
+            r1 = self.client.get(f'/api/v1/music/library/{tid_ok}/lyric?auto_fetch=1')
+            r2 = self.client.get(f'/api/v1/music/library/{tid_ok}/lyric?auto_fetch=1')
+        self.assertEqual(r1.status_code, 200)
+        self.assertTrue(r1.json()['auto_fetched'])
+        self.assertIn('对这个世界', r1.json()['lyric'])
+        self.assertTrue((self.mp3_root / '稻香 - 周杰伦.lrc').is_file())
+        self.assertFalse(r2.json()['auto_fetched'])
+        self.assertIn('对这个世界', r2.json()['lyric'])
+        self.assertEqual(m_fetch_ok.call_count, 1)
+
+        # 2. 本地曲库无歌词且抓取失败 -> 持久化标记 lyric_source='auto_failed'，后续多次播放绝不再继续尝试
+        r_fail = self.client.post(
+            '/api/v1/music/library/upload',
+            files=[('files', ('冷门纯音乐 - 未知作者.mp3', b'MP3_DATA' * 200, 'audio/mpeg'))],
+        )
+        tid_fail = r_fail.json()['items'][0]['id']
+        with mock.patch('app.music_player.online_fetch_lyric', return_value=('', '')) as m_fetch_fail:
+            rf1 = self.client.get(f'/api/v1/music/library/{tid_fail}/lyric?auto_fetch=1')
+            rf2 = self.client.get(f'/api/v1/music/library/{tid_fail}/lyric?auto_fetch=1')
+            rf3 = self.client.get(f'/api/v1/music/library/{tid_fail}/lyric?auto_fetch=1')
+        self.assertEqual(rf1.json()['lyric'], '')
+        self.assertTrue(rf1.json()['auto_fetch_failed'])
+        self.assertTrue(rf2.json()['auto_fetch_failed'])
+        self.assertTrue(rf3.json()['auto_fetch_failed'])
+        self.assertEqual(self.fake_db.tracks[tid_fail]['lyric_source'], music_player.LYRIC_AUTO_FAILED_SOURCE)
+        self.assertEqual(m_fetch_fail.call_count, 1)
+
+        # 3. 在线曲目歌词缺失自动抓取失败后也不再重试
+        fake_song = types.SimpleNamespace(
+            song_name='无词在线歌', singers='某歌手', album='', ext='mp3',
+            download_url='https://example.test/x.mp3', lyric='', file_size_bytes=2048,
+        )
+        tok = music_player.REGISTRY.add(fake_song, 'KuwoMusicClient', types.SimpleNamespace())
+        with mock.patch('app.music_player.online_fetch_lyric', return_value=('', '')) as m_online_fail:
+            ro1 = self.client.get(f'/api/v1/music/lyric/{tok}?auto_fetch=1')
+            ro2 = self.client.get(f'/api/v1/music/lyric/{tok}?auto_fetch=1')
+        self.assertTrue(ro1.json()['auto_fetch_failed'])
+        self.assertTrue(ro2.json()['auto_fetch_failed'])
+        self.assertEqual(m_online_fail.call_count, 1)
+
+    def test_download_manager_lists_all_queues_and_supports_delete_and_clear(self):
+        """下载管理接口统一列出手动/榜单下载与后台 MP3 高品升级队列，支持单条删除/中止与批量清空。"""
+        # 清理隔离先前内存下载记录
+        music_player.DOWNLOADS.clear('all')
+        music_player.DOWNLOADS._cancelled.clear()
+
+        # 准备 2 条手动/榜单队列任务（1 条进行中 + 1 条已完成）和 2 条 MySQL 升级队列任务（1 条进行中 + 1 条已完成）
+        music_player.DOWNLOADS.update('dl-m-active', status='downloading', queue_type='chart', title='正在下载榜歌', artist='歌手A', downloaded=1024, total=4096, speed=512)
+        music_player.DOWNLOADS.update('dl-m-done', status='done', queue_type='manual', title='已下完歌曲', artist='歌手B', ext='flac', downloaded=8192, total=8192, speed=0)
+        part_file = self.state_root / 'tmp' / 'dl-m-active.part'
+        part_file.parent.mkdir(parents=True, exist_ok=True)
+        part_file.write_bytes(b'PARTIAL')
+
+        r_up1 = self.client.post('/api/v1/music/library/upload', files=[('files', ('老歌一 - 甲.mp3', b'M' * 400, 'audio/mpeg'))])
+        r_up2 = self.client.post('/api/v1/music/library/upload', files=[('files', ('老歌二 - 乙.mp3', b'M' * 400, 'audio/mpeg'))])
+        tid1 = r_up1.json()['items'][0]['id']
+        tid2 = r_up2.json()['items'][0]['id']
+        j1 = self.client.post(f'/api/v1/music/library/{tid1}/play').json()['upgrade_job_id']
+        j2 = self.client.post(f'/api/v1/music/library/{tid2}/play').json()['upgrade_job_id']
+        self.fake_db.background_jobs[j2]['state'] = 'completed'
+        self.fake_db.background_jobs[j2]['result'] = json.dumps({'status': 'no_higher_quality', 'title': '老歌二'})
+
+        # 1. GET /api/v1/music/downloads 统一汇总 4 条队列
+        r_list = self.client.get('/api/v1/music/downloads')
+        self.assertEqual(r_list.status_code, 200)
+        data = r_list.json()
+        self.assertEqual(data['total'], 4)
+        self.assertEqual(data['manual_count'], 2)
+        self.assertEqual(data['upgrade_count'], 2)
+        self.assertEqual(data['active_count'], 2)
+
+        # 2. 删除单条进行中的手动下载 -> 立刻删除记录、标记取消并删除临时 .part，后续 update 不回写复活
+        r_del_m = self.client.delete('/api/v1/music/downloads/dl-m-active?queue_type=chart')
+        self.assertEqual(r_del_m.status_code, 200)
+        self.assertTrue(music_player.DOWNLOADS.is_cancelled('dl-m-active'))
+        self.assertFalse(part_file.exists())
+        music_player.DOWNLOADS.update('dl-m-active', status='downloading', downloaded=2048)
+        self.assertIsNone(music_player.DOWNLOADS.get('dl-m-active'))
+
+        # 3. 删除单条 MP3 高品升级队列任务 -> 从 background_jobs 移除且不删除 /mp3 原曲文件
+        r_del_u = self.client.delete(f'/api/v1/music/downloads/{j1}?queue_type=upgrade')
+        self.assertEqual(r_del_u.status_code, 200)
+        self.assertNotIn(j1, self.fake_db.background_jobs)
+        self.assertTrue((self.mp3_root / '老歌一 - 甲.mp3').is_file())
+
+        # 4. 批量清理已完成（保留任何进行中），随后清空全部
+        r_clear_done = self.client.delete('/api/v1/music/downloads?scope=completed')
+        self.assertEqual(r_clear_done.status_code, 200)
+        self.assertEqual(r_clear_done.json()['deleted_total'], 2)
+        self.assertEqual(self.client.get('/api/v1/music/downloads').json()['total'], 0)
+
     def test_frontend_renamed_to_home_with_charts_section(self):
-        """验证前端首页四榜 2×2 双列卡片内再分两列、去行内按钮、全页面接管右键菜单及高品自动升级联动。"""
+        """验证前端首页四榜 2×2 双列卡片、全局右键菜单、最底双行歌词条与下载管理视图，符合合规约束。"""
         html = self.client.get('/music').text
         css = self.client.get('/music/static/style.css').text
         js = self.client.get('/music/static/app.js').text
         self.assertIn('<span>首页</span>', html)
+        self.assertIn('data-view="downloads"', html)
         self.assertNotIn('4榜', html)
         self.assertNotIn('onlineCountBadge', html)
         self.assertNotIn('onlineCountBadge', js)
         self.assertIn('id="chartsSection"', html)
         self.assertIn('id="refreshChartsBtn"', html)
         self.assertIn('id="trackContextMenu"', html)
-        self.assertIn('id="upgradeList"', html)
+        self.assertIn('id="downloadsSection"', html)
+        self.assertIn('id="dlManageList"', html)
+        self.assertIn('id="bottomLyricBar"', html)
+        self.assertIn('id="bottomLyric1"', html)
+        self.assertIn('id="bottomLyric2"', html)
         # 外层 .charts-grid 与内层 .chart-list 均采用双列排布
         self.assertGreaterEqual(css.count('grid-template-columns:repeat(2,minmax(0,1fr))'), 2)
         # 已去掉排行榜行内试听/下载按钮，改由双击试听 + 全局接管右键操作全部歌曲
@@ -561,7 +672,11 @@ class MusicChartsTests(unittest.TestCase):
         self.assertIn('openTrackContextMenu', js)
         self.assertIn('openPlaylistContextMenu', js)
         self.assertIn('buildContextTargetFromPlayable', js)
-        self.assertIn('pollQualityUpgrades', js)
+        self.assertIn('renderBottomLyricBar', js)
+        self.assertIn('auto_fetch=1', js)
+        self.assertIn('refreshDownloadQueues', js)
+        self.assertIn('deleteDownloadItem', js)
+        self.assertIn('clearDownloadQueue', js)
         self.assertIn('/upgrade-quality', js)
         self.assertIn('collectRemoteTrack', js)
         self.assertIn('skip_if_exists: true', js)

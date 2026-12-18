@@ -30,6 +30,9 @@
         <button type="button" class="nav-item" data-view="local">
           <span>本机临时播放</span><span class="nav-badge" id="localCountBadge">0</span>
         </button>
+        <button type="button" class="nav-item" data-view="downloads">
+          <span>下载管理</span><span class="nav-badge" id="downloadNavBadge">0</span>
+        </button>
       </nav>
 
       <div class="nav-group playlist-group">
@@ -112,6 +115,21 @@
         <input type="file" id="uploadPlaylistFilesInput" multiple accept=".mp3,.flac,.wav,.m4a,.aac,.ogg,.opus,.wma,.lrc" hidden>
       </section>
 
+      <!-- 下载管理专属工具条 -->
+      <section class="toolbar" id="downloadsToolbar" hidden>
+        <div class="segmented" role="tablist" aria-label="下载队列筛选">
+          <button type="button" class="seg-btn active" data-dl-filter="all">全部</button>
+          <button type="button" class="seg-btn" data-dl-filter="active">进行中</button>
+          <button type="button" class="seg-btn" data-dl-filter="done">已完成</button>
+          <button type="button" class="seg-btn" data-dl-filter="manual">手动/榜单</button>
+          <button type="button" class="seg-btn" data-dl-filter="upgrade">MP3高品升级</button>
+        </div>
+        <button type="button" class="pill-btn" id="refreshDownloadsBtn">刷新队列</button>
+        <button type="button" class="pill-btn" id="clearDoneDownloadsBtn">清理已完成</button>
+        <button type="button" class="pill-btn danger-ghost" id="clearAllDownloadsBtn">清空全部</button>
+        <span class="status-text" id="downloadsStatus"></span>
+      </section>
+
       <!-- 在线按歌词反查候选区 -->
       <section class="candidates-bar" id="lyricCandidatesBar" hidden>
         <div class="candidates-title">歌词反查候选（点击任一候选立即全网搜播）</div>
@@ -127,6 +145,11 @@
             <span class="charts-updated" id="chartsUpdatedAt">缓存加载中…</span>
           </div>
           <div class="charts-grid" id="chartsGrid"></div>
+        </div>
+
+        <!-- 下载管理主视图（所有手动/榜单下载与后台 MP3 高品升级队列统一列出并支持删除） -->
+        <div class="downloads-section" id="downloadsSection" hidden>
+          <ul class="dl-manage-list" id="dlManageList"></ul>
         </div>
 
         <div class="dropzone" id="localDropzone" hidden>
@@ -220,6 +243,12 @@
     </div>
   </footer>
 
+  <!-- 页面最下方常驻双行实时歌词条（播放歌曲时显示最近两句歌词，点击展开完整纯歌词视图） -->
+  <button type="button" class="bottom-lyric-bar" id="bottomLyricBar" hidden title="点击展开完整纯歌词界面">
+    <span class="bl-line" id="bottomLyric1"></span>
+    <span class="bl-line" id="bottomLyric2"></span>
+  </button>
+
   <!-- 右侧抽屉：播放队列 -->
   <aside class="side-drawer" id="queueDrawer" hidden>
     <div class="drawer-head">
@@ -235,15 +264,14 @@
   <!-- 右侧抽屉：下载与后台高品自动升级队列 -->
   <aside class="side-drawer" id="dlDrawer" hidden>
     <div class="drawer-head">
-      <strong>下载与高品自动升级队列</strong>
-      <button type="button" class="icon-btn" id="closeDlBtn" aria-label="关闭下载面板">✕</button>
+      <strong>全部下载队列</strong>
+      <div class="drawer-head-btns">
+        <button type="button" class="mini-btn" id="openDlManageBtn">下载管理</button>
+        <button type="button" class="mini-btn" id="drawerClearDoneBtn">清已完成</button>
+        <button type="button" class="icon-btn" id="closeDlBtn" aria-label="关闭下载面板">✕</button>
+      </div>
     </div>
     <ul class="drawer-list" id="dlList"></ul>
-    <div class="drawer-subhead" id="upgradeQueueHead" hidden>
-      <span>MP3 自动高品升级队列</span>
-      <span class="nav-badge" id="upgradeQueueBadge">0</span>
-    </div>
-    <ul class="drawer-list upgrade-list" id="upgradeList" hidden></ul>
   </aside>
 
   <!-- 自定义深色弹窗：50 个免登录音乐源分组选择器 -->

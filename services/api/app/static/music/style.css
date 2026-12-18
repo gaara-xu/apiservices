@@ -17,11 +17,14 @@
   --danger:#df6b77;
   --danger-bg:#472029;
   --player-h:84px;
+  --bottom-lyric-h:0px;
   --sidebar-w:236px;
   font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
 }
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--text);overflow:hidden;-webkit-font-smoothing:antialiased}
+body{display:flex;flex-direction:column;height:100dvh}
+body.has-bottom-lyric{--bottom-lyric-h:48px}
 button,input,textarea{font:inherit;color:inherit}
 button{cursor:pointer;border:none;background:none}
 a{color:var(--muted);text-decoration:none}
@@ -31,11 +34,12 @@ a:hover{color:var(--text)}
 ::-webkit-scrollbar-thumb{background:#2d394a;border-radius:8px}
 ::-webkit-scrollbar-track{background:transparent}
 
-/* 主双栏外壳 + 底部播放栏 */
+/* 主双栏外壳 + 底部播放栏 + 最下方双行实时歌词条 */
 .app-shell{
   display:grid;
   grid-template-columns:var(--sidebar-w) minmax(0,1fr);
-  height:calc(100dvh - var(--player-h));
+  flex:1;
+  min-height:0;
 }
 
 /* 左侧栏 */
@@ -421,6 +425,7 @@ a:hover{color:var(--text)}
 /* 底部常驻播放栏 */
 .player-bar{
   height:var(--player-h);
+  flex:none;
   background:var(--bg-panel);
   border-top:1px solid var(--border);
   display:grid;
@@ -431,6 +436,41 @@ a:hover{color:var(--text)}
   position:relative;
   z-index:20;
 }
+
+/* 页面最下方常驻双行实时歌词条（纯深色简洁，播放时展示最近两句歌词） */
+.bottom-lyric-bar{
+  width:100%;
+  height:48px;
+  flex:none;
+  background:#0c1016;
+  border-top:1px solid var(--border);
+  padding:4px 20px;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  gap:2px;
+  text-align:center;
+  position:relative;
+  z-index:20;
+  transition:background .15s;
+}
+.bottom-lyric-bar:hover{background:#121823}
+.bl-line{
+  max-width:min(960px,100%);
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  font-size:12px;
+  line-height:1.35;
+  color:var(--muted);
+}
+.bl-line.active{
+  font-size:13px;
+  font-weight:600;
+  color:#dcf8ec;
+}
+.bl-line:empty{display:none}
 .now-playing{
   display:flex;
   align-items:center;
@@ -489,7 +529,7 @@ a:hover{color:var(--text)}
   position:fixed;
   top:12px;
   right:12px;
-  bottom:calc(var(--player-h) + 12px);
+  bottom:calc(var(--player-h) + var(--bottom-lyric-h) + 12px);
   width:min(380px,calc(100vw - 24px));
   background:var(--bg-panel);
   border:1px solid var(--border-strong);
@@ -501,22 +541,49 @@ a:hover{color:var(--text)}
   overflow:hidden;
 }
 .drawer-head{
-  display:flex;align-items:center;justify-content:space-between;
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
   padding:12px 14px;border-bottom:1px solid var(--border);font-size:14px;
 }
+.drawer-head-btns{display:flex;align-items:center;gap:6px}
 .drawer-list{list-style:none;margin:0;padding:8px;overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:6px}
-.drawer-subhead{
-  display:flex;align-items:center;justify-content:space-between;gap:8px;
-  padding:8px 14px;border-top:1px solid var(--border);border-bottom:1px solid var(--border);
-  background:#121822;font-size:12px;color:var(--muted);flex:none;
-}
-.upgrade-list{flex:0 1 48%;min-height:0}
 .drawer-item{
   padding:9px 10px;border-radius:9px;background:var(--bg-elev);border:1px solid var(--border);
   display:flex;flex-direction:column;gap:4px;
 }
 .drawer-item.active{border-color:var(--accent);background:var(--accent-soft)}
-.drawer-item.ctx-active,.track-row.ctx-active,.nav-item.ctx-active{background:var(--bg-hover);outline:1px solid var(--accent-strong)}
+.drawer-item.ctx-active,.track-row.ctx-active,.nav-item.ctx-active,.dl-manage-row.ctx-active{background:var(--bg-hover);outline:1px solid var(--accent-strong)}
+
+/* 下载管理主视图 */
+.downloads-section{display:flex;flex-direction:column;gap:10px}
+.dl-manage-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.dl-manage-row{
+  display:grid;
+  grid-template-columns:32px minmax(180px,1.8fr) minmax(160px,1.2fr) minmax(140px,1fr) auto;
+  align-items:center;
+  gap:12px;
+  padding:10px 12px;
+  border-radius:10px;
+  background:var(--bg-panel);
+  border:1px solid var(--border);
+}
+.dl-manage-row:hover{border-color:var(--border-strong);background:#18202c}
+.dl-manage-main{min-width:0;display:flex;flex-direction:column;gap:3px}
+.dl-manage-title{
+  display:flex;align-items:center;gap:6px;
+  font-size:13.5px;font-weight:600;color:var(--text);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.dl-manage-title .name-text{overflow:hidden;text-overflow:ellipsis}
+.dl-manage-sub{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dl-manage-prog{display:flex;flex-direction:column;gap:5px;min-width:0}
+.dl-manage-state{font-size:12px;color:#c9d6e6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dl-manage-state.done{color:#9ee8ca}
+.dl-manage-state.error{color:#f0a1aa}
+.dl-manage-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px}
+@media (max-width:920px){
+  .dl-manage-row{grid-template-columns:24px minmax(0,1fr) auto;gap:8px}
+  .dl-manage-prog,.dl-manage-state{display:none}
+}
 .drawer-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .drawer-name{font-size:13px;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .drawer-sub{font-size:11.5px;color:var(--muted)}
@@ -751,7 +818,7 @@ a:hover{color:var(--text)}
 .toast{
   position:fixed;
   left:50%;
-  bottom:calc(var(--player-h) + 16px);
+  bottom:calc(var(--player-h) + var(--bottom-lyric-h) + 16px);
   transform:translate(-50%,12px);
   opacity:0;
   pointer-events:none;
@@ -774,7 +841,7 @@ a:hover{color:var(--text)}
   .app-shell{grid-template-columns:1fr}
   .mobile-only{display:inline-flex}
   .sidebar{
-    position:fixed;left:0;top:0;bottom:var(--player-h);width:260px;z-index:30;
+    position:fixed;left:0;top:0;bottom:calc(var(--player-h) + var(--bottom-lyric-h));width:260px;z-index:30;
     transform:translateX(-105%);transition:transform .2s;
   }
   .sidebar.open{transform:translateX(0)}

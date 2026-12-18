@@ -24,7 +24,7 @@
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--text);overflow:hidden;-webkit-font-smoothing:antialiased}
 body{display:flex;flex-direction:column;height:100dvh}
-body.has-bottom-lyric{--bottom-lyric-h:48px}
+body.has-bottom-lyric{--bottom-lyric-h:76px}
 button,input,textarea{font:inherit;color:inherit}
 button{cursor:pointer;border:none;background:none}
 a{color:var(--muted);text-decoration:none}
@@ -437,19 +437,19 @@ a:hover{color:var(--text)}
   z-index:20;
 }
 
-/* 页面最下方常驻双行实时歌词条（纯深色简洁，播放时展示最近两句歌词） */
+/* 页面最下方常驻双行实时歌词条（铺满整个底部空间，大字号清晰展示最近两句歌词） */
 .bottom-lyric-bar{
   width:100%;
-  height:48px;
+  height:var(--bottom-lyric-h);
   flex:none;
   background:#0c1016;
   border-top:1px solid var(--border);
-  padding:4px 20px;
+  padding:10px 28px;
   display:flex;
   flex-direction:column;
   align-items:center;
   justify-content:center;
-  gap:2px;
+  gap:6px;
   text-align:center;
   position:relative;
   z-index:20;
@@ -457,18 +457,21 @@ a:hover{color:var(--text)}
 }
 .bottom-lyric-bar:hover{background:#121823}
 .bl-line{
-  max-width:min(960px,100%);
+  width:100%;
+  max-width:100%;
   white-space:nowrap;
   overflow:hidden;
   text-overflow:ellipsis;
-  font-size:12px;
+  font-size:15px;
   line-height:1.35;
-  color:var(--muted);
+  letter-spacing:.2px;
+  color:#95a5bc;
 }
 .bl-line.active{
-  font-size:13px;
-  font-weight:600;
-  color:#dcf8ec;
+  font-size:20px;
+  font-weight:650;
+  letter-spacing:.4px;
+  color:#effcf6;
 }
 .bl-line:empty{display:none}
 .now-playing{
@@ -890,4 +893,8 @@ a:hover{color:var(--text)}
   .stage-lyrics{padding:10vh 6px 18vh}
   .player-bar{grid-template-columns:minmax(0,1fr) auto;padding:0 10px;gap:10px}
   .player-right,.seek-row{display:none}
+  body.has-bottom-lyric{--bottom-lyric-h:64px}
+  .bottom-lyric-bar{padding:8px 14px;gap:4px}
+  .bl-line{font-size:13px}
+  .bl-line.active{font-size:16px}
 }

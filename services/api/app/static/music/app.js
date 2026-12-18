@@ -40,6 +40,10 @@ const state = {
   activeLyricIdx: -1,
   searchES: null,
   dlCount: 0,
+  activeUpgradeCount: 0,
+  upgradePollTimer: null,
+  seenUpgradedJobs: new Set(),
+  upgradeJobs: [],
   libraryQueryTimer: null,
   pendingSeekSec: null,
   editingPlaylistId: null,
@@ -337,6 +341,9 @@ async function loadAndPlayTrack(track, seekSec = null) {
         track.raw.play_count = stat.play_count;
         track.raw.last_played_at = stat.last_played_at;
       }
+      if (stat.upgrade_state === 'queued' || stat.upgrade_state === 'running') {
+        pollQualityUpgrades(true);
+      }
     }).catch(() => {});
   }
   await loadLyricsForTrack(track);
@@ -581,6 +588,9 @@ function renderChartsGrid() {
         itemId: item.item_id,
         songName: item.song_name,
         singers: item.singers || '未知艺人',
+        playable: p,
+        playableList,
+        idx,
         rowEl: li,
       });
       ol.appendChild(li);
@@ -602,113 +612,534 @@ function closeTrackContextMenu() {
 }
 
 /**
- * 弹出自定义深色右键菜单：提供“下载”和“添加进收藏夹”（含快速选择歌单/我的收藏与多选弹窗）。
+ * 通用自定义深色右键菜单渲染器（支持主项、危险项、分隔线与自动防溢出二级子菜单）。
  */
-function openTrackContextMenu(ev, target) {
+function showCustomContextMenu(ev, { header = '', headerTitle = '', rowEl = null, items = [] }) {
   ev.preventDefault();
   ev.stopPropagation();
   closeTrackContextMenu();
 
   const menu = $('#trackContextMenu');
-  if (!menu) return;
-  if (target.rowEl) {
-    state.ctxRowEl = target.rowEl;
-    target.rowEl.classList.add('ctx-active');
+  if (!menu || !items.length) return;
+  if (rowEl) {
+    state.ctxRowEl = rowEl;
+    rowEl.classList.add('ctx-active');
   }
-  const songLabel = `${target.songName} - ${target.singers}`;
   menu.innerHTML = '';
 
-  const header = document.createElement('div');
-  header.className = 'ctx-header';
-  header.textContent = target.songName;
-  header.title = songLabel;
-  menu.appendChild(header);
-
-  const dlBtn = document.createElement('button');
-  dlBtn.type = 'button';
-  dlBtn.className = 'ctx-item';
-  dlBtn.innerHTML = '<span class="ctx-item-label">↓ 下载</span>';
-  dlBtn.onclick = () => {
-    closeTrackContextMenu();
-    if (target.kind === 'chart') {
-      startChartDownload(target.chartId, target.itemId, songLabel);
-    } else {
-      startOnlineDownload(target.token, songLabel);
-    }
-  };
-  menu.appendChild(dlBtn);
-
-  const wrap = document.createElement('div');
-  wrap.className = 'ctx-submenu-wrap';
-
-  const favMainBtn = document.createElement('button');
-  favMainBtn.type = 'button';
-  favMainBtn.className = 'ctx-item';
-  favMainBtn.innerHTML = '<span class="ctx-item-label">★ 添加进收藏夹</span><span class="ctx-arrow">▸</span>';
-  favMainBtn.onclick = () => {
-    closeTrackContextMenu();
-    openCollectRemoteDialog(target);
-  };
-  wrap.appendChild(favMainBtn);
-
-  const sub = document.createElement('div');
-  sub.className = 'ctx-submenu';
-
-  const favOnlyItem = document.createElement('button');
-  favOnlyItem.type = 'button';
-  favOnlyItem.className = 'ctx-item';
-  favOnlyItem.innerHTML = '<span class="ctx-item-label">★ 我的收藏</span>';
-  favOnlyItem.onclick = () => {
-    closeTrackContextMenu();
-    collectRemoteTrack(target, { playlistIds: [], favorite: true });
-  };
-  sub.appendChild(favOnlyItem);
-
-  if (state.playlists.length) {
-    const sep = document.createElement('div');
-    sep.className = 'ctx-sep';
-    sub.appendChild(sep);
-    state.playlists.forEach((pl) => {
-      const plBtn = document.createElement('button');
-      plBtn.type = 'button';
-      plBtn.className = 'ctx-item';
-      plBtn.innerHTML = `<span class="ctx-item-label">♪ ${esc(pl.name)}</span><span class="nav-badge">${pl.track_count || 0}</span>`;
-      plBtn.onclick = () => {
-        closeTrackContextMenu();
-        collectRemoteTrack(target, { playlistIds: [pl.id], favorite: false });
-      };
-      sub.appendChild(plBtn);
-    });
+  if (header) {
+    const hdr = document.createElement('div');
+    hdr.className = 'ctx-header';
+    hdr.textContent = header;
+    hdr.title = headerTitle || header;
+    menu.appendChild(hdr);
   }
 
-  const sep2 = document.createElement('div');
-  sep2.className = 'ctx-sep';
-  sub.appendChild(sep2);
+  const submenus = [];
+  const renderEntry = (entry, container) => {
+    if (entry.sep) {
+      const sep = document.createElement('div');
+      sep.className = 'ctx-sep';
+      container.appendChild(sep);
+      return;
+    }
+    if (Array.isArray(entry.submenu) && entry.submenu.length) {
+      const wrap = document.createElement('div');
+      wrap.className = 'ctx-submenu-wrap';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ctx-item' + (entry.danger ? ' danger' : '');
+      btn.innerHTML = `<span class="ctx-item-label">${esc(entry.label)}</span><span class="ctx-arrow">▸</span>`;
+      btn.onclick = () => {
+        if (entry.onClick) {
+          closeTrackContextMenu();
+          entry.onClick();
+        }
+      };
+      wrap.appendChild(btn);
 
-  const multiBtn = document.createElement('button');
-  multiBtn.type = 'button';
-  multiBtn.className = 'ctx-item';
-  multiBtn.innerHTML = '<span class="ctx-item-label">＋ 选择多个 / 新建收藏夹…</span>';
-  multiBtn.onclick = () => {
-    closeTrackContextMenu();
-    openCollectRemoteDialog(target);
+      const sub = document.createElement('div');
+      sub.className = 'ctx-submenu';
+      entry.submenu.forEach((subEntry) => renderEntry(subEntry, sub));
+      wrap.appendChild(sub);
+      container.appendChild(wrap);
+      submenus.push(sub);
+      return;
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ctx-item' + (entry.danger ? ' danger' : '');
+    const badgeHtml = entry.badge !== undefined && entry.badge !== null
+      ? `<span class="nav-badge">${esc(entry.badge)}</span>`
+      : '';
+    btn.innerHTML = `<span class="ctx-item-label">${esc(entry.label)}</span>${badgeHtml}`;
+    btn.onclick = () => {
+      closeTrackContextMenu();
+      if (entry.onClick) entry.onClick();
+    };
+    container.appendChild(btn);
   };
-  sub.appendChild(multiBtn);
 
-  wrap.appendChild(sub);
-  menu.appendChild(wrap);
+  items.forEach((entry) => renderEntry(entry, menu));
 
   menu.hidden = false;
   const mw = menu.offsetWidth || 200;
-  const mh = menu.offsetHeight || 110;
+  const mh = menu.offsetHeight || 160;
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const left = Math.max(8, Math.min(ev.clientX, vw - mw - 8));
   const top = Math.max(8, Math.min(ev.clientY, vh - mh - 8));
   menu.style.left = `${left}px`;
   menu.style.top = `${top}px`;
-  sub.classList.toggle('flip-left', left + mw + 220 > vw);
-  sub.classList.toggle('flip-up', top + mh + 220 > vh);
+  submenus.forEach((sub) => {
+    sub.classList.toggle('flip-left', left + mw + 220 > vw);
+    sub.classList.toggle('flip-up', top + mh + 220 > vh);
+  });
+}
+
+/**
+ * 构造远端歌曲（排行榜 / 在线搜索）的“添加进收藏夹”二级子菜单项列表。
+ */
+function buildRemoteCollectSubmenu(target) {
+  const sub = [
+    {
+      label: '★ 我的收藏',
+      onClick: () => collectRemoteTrack(target, { playlistIds: [], favorite: true }),
+    },
+  ];
+  if (state.playlists.length) {
+    sub.push({ sep: true });
+    state.playlists.forEach((pl) => {
+      sub.push({
+        label: `♪ ${pl.name}`,
+        badge: pl.track_count || 0,
+        onClick: () => collectRemoteTrack(target, { playlistIds: [pl.id], favorite: false }),
+      });
+    });
+  }
+  sub.push({ sep: true });
+  sub.push({
+    label: '＋ 选择多个 / 新建收藏夹…',
+    onClick: () => openCollectRemoteDialog(target),
+  });
+  return sub;
+}
+
+/**
+ * 构造本地曲库/歌单歌曲的“所属歌单”快速勾选二级子菜单项列表。
+ */
+function buildLocalPlaylistSubmenu(track) {
+  const currentSet = new Set(track.playlist_ids || []);
+  const sub = [];
+  if (state.playlists.length) {
+    state.playlists.forEach((pl) => {
+      const checked = currentSet.has(pl.id);
+      sub.push({
+        label: `${checked ? '✓ ' : '　 '}${pl.name}`,
+        badge: pl.track_count || 0,
+        onClick: () => toggleLocalTrackPlaylistMembership(track, pl),
+      });
+    });
+    sub.push({ sep: true });
+  }
+  sub.push({
+    label: '＋ 多选管理 / 新建歌单…',
+    onClick: () => openAddToPlaylistDialog(track),
+  });
+  return sub;
+}
+
+/**
+ * 在右键子菜单中一键切换单首本地歌曲与某个歌单的指向关系（不复制不删除原文件）。
+ */
+async function toggleLocalTrackPlaylistMembership(track, playlist) {
+  const next = new Set(track.playlist_ids || []);
+  const adding = !next.has(playlist.id);
+  if (adding) next.add(playlist.id);
+  else next.delete(playlist.id);
+  try {
+    const res = await apiFetch(`/library/${track.id}/playlists`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playlist_ids: Array.from(next) }),
+    });
+    track.playlist_ids = res.playlist_ids;
+    track.playlists = res.playlists;
+    showToast(adding ? `已将《${track.title}》加入歌单「${playlist.name}」` : `已将《${track.title}》移出歌单「${playlist.name}」`);
+    await loadPlaylists();
+    if (state.view === 'library') await refreshLibrary($('#searchInput').value);
+    else if (state.view === 'playlist' && state.activePlaylistId) await loadPlaylistTracks(state.activePlaylistId, $('#searchInput').value);
+  } catch (err) {
+    showToast('更新歌单归属失败：' + err.message);
+  }
+}
+
+/**
+ * 触发单首 MP3 曲目的手动高品寻源与后台自动下载替换任务。
+ */
+async function triggerTrackQualityUpgrade(track) {
+  try {
+    const res = await apiFetch(`/library/${track.id}/upgrade-quality?force=true`, { method: 'POST' });
+    showToast(res.message || `已加入后台高品查找队列：${track.title}`);
+    if (res.upgrade_state === 'queued' || res.upgrade_state === 'running') {
+      pollQualityUpgrades(true);
+    }
+  } catch (err) {
+    showToast('触发高品升级失败：' + err.message);
+  }
+}
+
+/**
+ * 弹出覆盖全页面全部歌曲类型的自定义纯深色右键菜单。
+ */
+function openTrackContextMenu(ev, target) {
+  const songLabel = `${target.songName || target.title || ''} - ${target.singers || target.artist || '未知艺人'}`;
+  const header = target.songName || target.title || '歌曲操作';
+  const items = [];
+
+  // 1. 播放与入队动作
+  if (target.onPlay) {
+    items.push({ label: target.kind === 'chart' ? '▶ 播放试听' : '▶ 立即播放', onClick: target.onPlay });
+  } else if (Array.isArray(target.playableList) && Number.isInteger(target.idx)) {
+    items.push({
+      label: target.kind === 'chart' ? '▶ 播放试听' : '▶ 立即播放',
+      onClick: () => playFromList(target.playableList, target.idx),
+    });
+  }
+  if (target.playable && !target.inQueue) {
+    items.push({ label: '＋ 加入播放队列', onClick: () => appendToQueue(target.playable) });
+  }
+
+  // 2. 排行榜 / 在线曲目专属动作
+  if (target.kind === 'chart' || target.kind === 'online') {
+    if (items.length) items.push({ sep: true });
+    items.push({
+      label: '↓ 下载',
+      onClick: () => {
+        if (target.kind === 'chart') startChartDownload(target.chartId, target.itemId, songLabel);
+        else startOnlineDownload(target.token, songLabel);
+      },
+    });
+    items.push({
+      label: '★ 添加进收藏夹',
+      onClick: () => openCollectRemoteDialog(target),
+      submenu: buildRemoteCollectSubmenu(target),
+    });
+  }
+
+  // 3. 110 本地曲库 / 自定义歌单曲目专属动作
+  if ((target.kind === 'library' || target.kind === 'playlist') && target.track) {
+    const track = target.track;
+    if (items.length) items.push({ sep: true });
+    items.push({
+      label: track.favorite ? '★ 取消收藏' : '☆ 收藏歌曲',
+      onClick: () => toggleTrackFavorite(track),
+    });
+    items.push({
+      label: '♪ 所属歌单',
+      onClick: () => openAddToPlaylistDialog(track),
+      submenu: buildLocalPlaylistSubmenu(track),
+    });
+    items.push({ label: '✎ 编辑歌曲信息', onClick: () => openTrackInfoDialog(track) });
+    if (track.has_lyric) {
+      items.push({ label: '词 编辑 / 查看歌词', onClick: () => openLyricEditor(track) });
+    } else {
+      items.push({ label: '词 在线补歌词', onClick: () => fetchLyricForLocalTrack(track) });
+    }
+    if (String(track.ext || '').toLowerCase() === 'mp3') {
+      items.push({
+        label: '⬆ 查找更高音质并自动替换',
+        onClick: () => triggerTrackQualityUpgrade(track),
+      });
+    }
+    if (track.audio_url) {
+      items.push({
+        label: '↓ 下载到本机',
+        onClick: () => {
+          const a = document.createElement('a');
+          a.href = `${track.audio_url}?download=1`;
+          a.download = '';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        },
+      });
+    }
+
+    if (target.kind === 'playlist' && Number.isInteger(target.playlistIndex)) {
+      if (target.playlistIndex > 0) {
+        items.push({ label: '↑ 歌单中上移', onClick: () => movePlaylistTrack(target.playlistIndex, -1) });
+      }
+      if (target.playlistIndex < (target.playlistTotal || 0) - 1) {
+        items.push({ label: '↓ 歌单中下移', onClick: () => movePlaylistTrack(target.playlistIndex, 1) });
+      }
+      items.push({ sep: true });
+      items.push({
+        label: '↩ 从当前歌单移出',
+        danger: true,
+        onClick: async () => {
+          try {
+            await apiFetch(`/playlists/${state.activePlaylistId}/tracks/${track.id}`, { method: 'DELETE' });
+            showToast('已从歌单移除');
+            await loadPlaylists();
+            await loadPlaylistTracks(state.activePlaylistId, $('#searchInput').value);
+          } catch (err) {
+            showToast('移出失败：' + err.message);
+          }
+        },
+      });
+    } else if (!target.inQueue) {
+      items.push({ sep: true });
+      items.push({ label: '✕ 永久删除曲目', danger: true, onClick: () => deleteLocalTrack(track) });
+    }
+  }
+
+  // 4. 本机临时播放曲目专属动作
+  if (target.kind === 'local' && target.localItem) {
+    const item = target.localItem;
+    if (items.length) items.push({ sep: true });
+    items.push({
+      label: '↑ 上传并存至 110 曲库',
+      onClick: async () => {
+        const up = [item.rawFile];
+        if (item.rawLrcFile) up.push(item.rawLrcFile);
+        await uploadFilesToServer(up);
+      },
+    });
+    if (!target.inQueue) {
+      items.push({ sep: true });
+      items.push({
+        label: '✕ 从临时列表移除',
+        danger: true,
+        onClick: () => {
+          URL.revokeObjectURL(item.audioUrl);
+          state.localTracks = state.localTracks.filter((x) => x.key !== item.key);
+          $('#localCountBadge').textContent = String(state.localTracks.length);
+          renderCurrentViewList();
+        },
+      });
+    }
+  }
+
+  // 5. 若是在播放队列中右键，末尾补充移出队列选项
+  if (target.inQueue && target.onRemoveFromQueue) {
+    items.push({ sep: true });
+    items.push({ label: '✕ 从播放队列移除', danger: true, onClick: target.onRemoveFromQueue });
+  }
+
+  showCustomContextMenu(ev, { header, headerTitle: songLabel, rowEl: target.rowEl || null, items });
+}
+
+/**
+ * 弹出左侧歌单导航项的自定义深色右键菜单（播放 / 编辑 / 删除）。
+ */
+function openPlaylistContextMenu(ev, pl, rowEl) {
+  showCustomContextMenu(ev, {
+    header: `歌单 · ${pl.name}`,
+    rowEl,
+    items: [
+      {
+        label: '▶ 播放此歌单',
+        onClick: async () => {
+          try {
+            const data = await apiFetch(`/playlists/${pl.id}/tracks`);
+            const list = (data.items || []).map((t) => toPlayableTrack('library', t));
+            if (!list.length) return showToast('该歌单暂无曲目');
+            playFromList(list, 0);
+          } catch (err) {
+            showToast('读取歌单失败：' + err.message);
+          }
+        },
+      },
+      { label: '✎ 编辑歌单名称/简介', onClick: () => openPlaylistDialog(pl) },
+      { sep: true },
+      {
+        label: '✕ 删除歌单',
+        danger: true,
+        onClick: async () => {
+          const ok = await confirmDialog('删除歌单', `确定删除歌单「${pl.name}」吗？\n不会删除 /mp3 目录下的歌曲原文件。`);
+          if (!ok) return;
+          try {
+            await apiFetch(`/playlists/${pl.id}`, { method: 'DELETE' });
+            showToast(`已删除歌单「${pl.name}」`);
+            if (state.view === 'playlist' && state.activePlaylistId === pl.id) switchView('library');
+            else await loadPlaylists();
+          } catch (err) {
+            showToast(err.message);
+          }
+        },
+      },
+    ],
+  });
+}
+
+/**
+ * 将统一播放队列对象转换为右键菜单上下文目标（供播放队列抽屉、底部播放栏与纯歌词页复用）。
+ */
+function buildContextTargetFromPlayable(track, extra = {}) {
+  if (!track) return null;
+  if (track.kind === 'chart') {
+    return {
+      kind: 'chart',
+      chartId: track.chart_id,
+      itemId: track.item_id,
+      songName: track.title,
+      singers: track.artist || '未知艺人',
+      playable: track,
+      ...extra,
+    };
+  }
+  if (track.kind === 'online') {
+    return {
+      kind: 'online',
+      token: track.token,
+      songName: track.title,
+      singers: track.artist || '未知艺人',
+      playable: track,
+      ...extra,
+    };
+  }
+  if (track.kind === 'library') {
+    const latest = state.libraryTracks.find((x) => x.id === track.id) || track.raw;
+    return {
+      kind: 'library',
+      songName: latest?.title || track.title,
+      singers: latest?.artist || track.artist || '未知艺人',
+      track: latest,
+      playable: track,
+      ...extra,
+    };
+  }
+  return {
+    kind: 'local',
+    songName: track.title,
+    singers: track.artist || '本机文件',
+    localItem: track.raw,
+    playable: track,
+    ...extra,
+  };
+}
+
+/**
+ * 同步更新底部“下载”角标数字（手动下载计数 + 活跃后台高品升级任务数）。
+ */
+function updateDownloadBadgeCount() {
+  $('#dlCount').textContent = String(state.dlCount + state.activeUpgradeCount);
+}
+
+/**
+ * 渲染右侧下载抽屉中的“MP3 自动高品升级队列”持久化任务列表。
+ */
+function renderUpgradeQueueDrawer() {
+  const head = $('#upgradeQueueHead');
+  const ul = $('#upgradeList');
+  const badge = $('#upgradeQueueBadge');
+  if (!head || !ul) return;
+  const jobs = state.upgradeJobs || [];
+  const hasJobs = jobs.length > 0;
+  head.hidden = !hasJobs;
+  ul.hidden = !hasJobs;
+  if (badge) badge.textContent = String(state.activeUpgradeCount || jobs.length);
+  if (!hasJobs) return;
+
+  const stageLabel = (job) => {
+    if (job.state === 'failed') return '升级失败';
+    if (job.state === 'pending') return '排队等待';
+    if (job.stage === 'searching' || job.state === 'running') {
+      if (job.stage === 'downloading') return '下载替换中';
+      return '寻源高品中';
+    }
+    const st = job.result?.status;
+    if (st === 'upgraded') return `已升 ${(job.result.new_ext || 'FLAC').toUpperCase()}`;
+    if (st === 'no_higher_quality') return '暂无更高音质';
+    if (st === 'already_upgraded') return '已是高音质';
+    if (st === 'skipped') return '已跳过';
+    return '已完成';
+  };
+
+  ul.innerHTML = '';
+  jobs.slice(0, 15).forEach((job) => {
+    const li = document.createElement('li');
+    li.className = 'drawer-item';
+    const pct = job.state === 'completed' ? 100 : (job.total ? Math.min(100, (job.downloaded / job.total) * 100) : (job.state === 'running' ? 25 : 8));
+    const subLeft = job.result?.status === 'upgraded'
+      ? `旧 MP3 已删 · ${fmtBytes(job.result.new_size_bytes)}`
+      : (job.downloaded ? `${fmtBytes(job.downloaded)}${job.total ? ' / ' + fmtBytes(job.total) : ''}` : (job.artist || '后台队列'));
+    const subRight = job.speed ? `${fmtBytes(job.speed)}/s` : (job.result?.source || (job.error ? String(job.error).slice(0, 18) : ''));
+    li.innerHTML = `
+      <div class="drawer-row"><span class="drawer-name">${esc(job.title || 'MP3 升级任务')}</span><span class="drawer-sub">${esc(stageLabel(job))}</span></div>
+      <div class="dl-bar"><i style="width:${pct}%"></i></div>
+      <div class="drawer-row"><span class="drawer-sub">${esc(subLeft)}</span><span class="drawer-sub">${esc(subRight)}</span></div>
+    `;
+    ul.appendChild(li);
+  });
+}
+
+/**
+ * 轮询共用持久后台队列中的 MP3 高品自动升级状态，完成替换时提示并自动刷新曲库/歌单展示。
+ */
+async function pollQualityUpgrades(isActiveTrigger = false) {
+  clearTimeout(state.upgradePollTimer);
+  state.upgradePollTimer = null;
+  try {
+    const data = await apiFetch('/upgrades?limit=20');
+    const items = data.items || [];
+    state.upgradeJobs = items;
+    state.activeUpgradeCount = Number(data.active_count || 0);
+    updateDownloadBadgeCount();
+    renderUpgradeQueueDrawer();
+
+    let newlyUpgraded = [];
+    for (const job of items) {
+      if (job.state === 'completed' && job.result?.status === 'upgraded') {
+        if (!state.seenUpgradedJobs.has(job.job_id)) {
+          state.seenUpgradedJobs.add(job.job_id);
+          if (isActiveTrigger) newlyUpgraded.push(job);
+        }
+      }
+    }
+    if (newlyUpgraded.length) {
+      const latest = newlyUpgraded[0];
+      const extUpper = String(latest.result.new_ext || 'FLAC').toUpperCase();
+      showToast(`已自动升级为 ${extUpper} 并删除旧 MP3：${latest.result.title || latest.title}`);
+      // 同步更新队列与当前播放曲目展示标签，不打断正在播放的音频流
+      newlyUpgraded.forEach((job) => {
+        const tid = job.track_id;
+        const newExt = String(job.result.new_ext || 'flac').toLowerCase();
+        const isLossless = ['flac', 'wav', 'alac', 'ape'].includes(newExt);
+        state.queue.forEach((qTrack) => {
+          if (qTrack.kind === 'library' && qTrack.id === tid) {
+            qTrack.ext = newExt;
+            qTrack.lossless = isLossless;
+            if (qTrack.raw) {
+              qTrack.raw.ext = newExt;
+              qTrack.raw.lossless = isLossless;
+              qTrack.raw.file = job.result.new_rel_path || qTrack.raw.file;
+            }
+          }
+        });
+        if (state.currentTrack?.kind === 'library' && state.currentTrack.id === tid) {
+          state.currentTrack.ext = newExt;
+          state.currentTrack.lossless = isLossless;
+          const badges = [];
+          if (state.currentTrack.album) badges.push(`<span class="tag">${esc(state.currentTrack.album)}</span>`);
+          badges.push(`<span class="tag ${isLossless ? 'lossless' : ''}">${esc(newExt.toUpperCase())}</span>`);
+          if (state.currentTrack.source) badges.push(`<span class="tag">${esc(state.currentTrack.source)}</span>`);
+          $('#stageMeta').innerHTML = badges.join('');
+        }
+      });
+      await refreshLibrary(state.view === 'library' ? $('#searchInput').value : '');
+      if (state.view === 'playlist' && state.activePlaylistId) {
+        await loadPlaylistTracks(state.activePlaylistId, $('#searchInput').value);
+      }
+    }
+
+    if (state.activeUpgradeCount > 0) {
+      state.upgradePollTimer = setTimeout(() => pollQualityUpgrades(true), 3000);
+    }
+  } catch {
+    // 忽略后台队列轮询的偶发网络波动
+  }
 }
 
 /**
@@ -987,7 +1418,7 @@ function renderLyricCandidates() {
  */
 function watchDownloadTask(downloadId, songLabel, options = {}) {
   state.dlCount += 1;
-  $('#dlCount').textContent = String(state.dlCount);
+  updateDownloadBadgeCount();
   const li = document.createElement('li');
   li.className = 'drawer-item';
   li.innerHTML = `
@@ -1348,6 +1779,7 @@ async function loadPlaylists() {
       btn.className = 'nav-item' + (state.view === 'playlist' && state.activePlaylistId === pl.id ? ' active' : '');
       btn.innerHTML = `<span class="pl-name">${esc(pl.name)}</span><span class="nav-badge">${pl.track_count || 0}</span>`;
       btn.onclick = () => switchView('playlist', pl.id);
+      btn.oncontextmenu = (e) => openPlaylistContextMenu(e, pl, btn);
       li.appendChild(btn);
       ul.appendChild(li);
     });
@@ -1700,6 +2132,44 @@ function renderCurrentViewList() {
         token: item.token,
         songName: item.song_name,
         singers: item.singers || '未知艺人',
+        playable: p,
+        playableList: playableAll,
+        idx,
+        rowEl: li,
+      });
+    } else if (state.view === 'library') {
+      li.oncontextmenu = (e) => openTrackContextMenu(e, {
+        kind: 'library',
+        songName: item.title,
+        singers: item.artist || '未知艺人',
+        track: item,
+        playable: p,
+        playableList: playableAll,
+        idx,
+        rowEl: li,
+      });
+    } else if (state.view === 'playlist') {
+      li.oncontextmenu = (e) => openTrackContextMenu(e, {
+        kind: 'playlist',
+        songName: item.title,
+        singers: item.artist || '未知艺人',
+        track: item,
+        playable: p,
+        playableList: playableAll,
+        idx,
+        playlistIndex: idx,
+        playlistTotal: items.length,
+        rowEl: li,
+      });
+    } else if (state.view === 'local') {
+      li.oncontextmenu = (e) => openTrackContextMenu(e, {
+        kind: 'local',
+        songName: item.title,
+        singers: item.artist || '本机文件',
+        localItem: item,
+        playable: p,
+        playableList: playableAll,
+        idx,
         rowEl: li,
       });
     }
@@ -1804,6 +2274,28 @@ function renderQueueDrawer() {
       else if (idx === state.queueIndex) state.queueIndex = Math.min(state.queueIndex, state.queue.length - 1);
       rebuildShuffleOrder(state.queueIndex);
       renderQueueDrawer();
+    };
+    li.ondblclick = () => {
+      state.queueIndex = idx;
+      loadAndPlayTrack(track);
+    };
+    li.oncontextmenu = (e) => {
+      const ctx = buildContextTargetFromPlayable(track, {
+        inQueue: true,
+        rowEl: li,
+        onPlay: () => {
+          state.queueIndex = idx;
+          loadAndPlayTrack(track);
+        },
+        onRemoveFromQueue: () => {
+          state.queue.splice(idx, 1);
+          if (idx < state.queueIndex) state.queueIndex -= 1;
+          else if (idx === state.queueIndex) state.queueIndex = Math.min(state.queueIndex, state.queue.length - 1);
+          rebuildShuffleOrder(state.queueIndex);
+          renderQueueDrawer();
+        },
+      });
+      if (ctx) openTrackContextMenu(e, ctx);
     };
     ul.appendChild(li);
   });
@@ -2232,7 +2724,11 @@ function initEvents() {
   $('#queueToggleBtn').onclick = () => { $('#dlDrawer').hidden = true; $('#queueDrawer').hidden = !$('#queueDrawer').hidden; };
   $('#closeQueueBtn').onclick = () => { $('#queueDrawer').hidden = true; };
   $('#clearQueueBtn').onclick = () => { state.queue = []; state.queueIndex = -1; renderQueueDrawer(); };
-  $('#dlToggleBtn').onclick = () => { $('#queueDrawer').hidden = true; $('#dlDrawer').hidden = !$('#dlDrawer').hidden; };
+  $('#dlToggleBtn').onclick = () => {
+    $('#queueDrawer').hidden = true;
+    $('#dlDrawer').hidden = !$('#dlDrawer').hidden;
+    if (!$('#dlDrawer').hidden) pollQualityUpgrades(true);
+  };
   $('#closeDlBtn').onclick = () => { $('#dlDrawer').hidden = true; };
 
   // 进度条与音量滑块
@@ -2267,6 +2763,34 @@ function initEvents() {
     if (state.currentTrack) showToast(`播放失败：${state.currentTrack.title}（可切换其他音乐源重试）`);
   });
 
+  // 全局接管页面右键菜单（保留输入框原生复制粘贴，其余空白处阻止浏览器原生菜单并收起当前自定义菜单）
+  document.addEventListener('contextmenu', (e) => {
+    if (e.target && e.target.closest && e.target.closest('input, textarea, [contenteditable="true"]')) {
+      return;
+    }
+    e.preventDefault();
+    closeTrackContextMenu();
+  });
+
+  // 底部正在播放栏与纯歌词页歌曲信息卡右键也可直接操作当前播放曲目
+  const bindCurrentTrackContextMenu = (el) => {
+    if (!el) return;
+    el.addEventListener('contextmenu', (e) => {
+      if (!state.currentTrack) return;
+      const ctx = buildContextTargetFromPlayable(state.currentTrack, {
+        inQueue: true,
+        rowEl: null,
+        onPlay: () => {
+          if (audio.paused) audio.play().catch(() => {});
+          else audio.pause();
+        },
+      });
+      if (ctx) openTrackContextMenu(e, ctx);
+    });
+  };
+  bindCurrentTrackContextMenu($('#toggleStageBtn'));
+  bindCurrentTrackContextMenu($('.stage-info'));
+
   // 全局右键菜单自动收起（外部点击 / 滚动 / 缩放 / Esc）
   document.addEventListener('click', (e) => {
     const menu = $('#trackContextMenu');
@@ -2300,6 +2824,7 @@ async function bootstrap() {
   setVolume(Number.isFinite(state.volume) ? state.volume : 0.8);
   initEvents();
   await Promise.all([loadSourcesMeta(), loadCharts(), refreshLibrary(''), loadPlaylists()]);
+  pollQualityUpgrades(false);
   renderQueueDrawer();
   renderCurrentViewList();
 }

@@ -623,6 +623,7 @@ def _search_candidates_for_item(item: dict[str, Any], preference: str) -> list[d
                     'source_id': source_id,
                     'source_short': meta.get('short', source_id),
                     'region': meta.get('region', 'cn'),
+                    'song_name': str(getattr(song, 'song_name', '') or ''),
                     'url': str(getattr(song, 'download_url')),
                     'ext': ext if is_allowed_audio_ext(ext) else 'mp3',
                     'size_bytes': sbytes,

@@ -80,8 +80,10 @@ def start(event, count=4):
     """启动四个共享工作线程，重复部署不重复创建学习调度任务。"""
     from .image_preference.ai import learning_tick
     from .image_preference.cleanup import delete_image
+    from .music_player import process_quality_upgrade_job
     register('image.learning.tick',learning_tick)
     register('image.cleanup',delete_image)
+    register('music.quality_upgrade',process_quality_upgrade_job)
     with connect() as conn,conn.cursor() as cur:
         submit(cur,'image.learning.tick',{},job_id='00000000-0000-0000-0000-000000000001');conn.commit()
     threads=[]

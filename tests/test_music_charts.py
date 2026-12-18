@@ -399,8 +399,147 @@ class MusicChartsTests(unittest.TestCase):
         self.assertEqual(r_online.json()['playlist_ids'], [pl1['id'], pl2['id'], pl3['id']])
         mock_online_bg.assert_not_called()
 
+    def test_play_mp3_auto_enqueues_upgrade_replaces_and_deletes_old_mp3(self):
+        """播放本地 MP3 自动入队共用持久队列寻源更高品质，校验通过后自动替换落盘并删除旧 MP3，保留原 ID 与多歌单。"""
+        pl = self.client.post('/api/v1/music/playlists', json={'name': '高品质测试单'}).json()
+        r_up = self.client.post(
+            '/api/v1/music/library/upload',
+            files=[
+                ('files', ('晴天 - 周杰伦.mp3', b'ID3_LOW_MP3' * 300, 'audio/mpeg')),
+                ('files', ('晴天 - 周杰伦.lrc', '[00:05.00]故事的小黄花\n'.encode('utf-8'), 'text/plain')),
+            ],
+            data={'playlist_id': str(pl['id'])},
+        )
+        self.assertEqual(r_up.status_code, 201)
+        tid = r_up.json()['items'][0]['id']
+        self.client.patch(f'/api/v1/music/library/{tid}', json={'favorite': True, 'note': '保留原备注'})
+        self.fake_db.tracks[tid]['bitrate_kbps'] = 128
+        self.fake_db.tracks[tid]['duration_sec'] = 269.0
+
+        # 1. 播放 MP3 自动入队共用 background_jobs
+        r_play1 = self.client.post(f'/api/v1/music/library/{tid}/play')
+        self.assertEqual(r_play1.status_code, 200)
+        p1 = r_play1.json()
+        self.assertEqual(p1['upgrade_state'], 'queued')
+        self.assertTrue(p1['upgrade_job_id'])
+        self.assertEqual(len(self.fake_db.background_jobs), 1)
+
+        # 2. 任务仍在队列时再次播放同一首 MP3 -> 幂等复用，不重复入队
+        r_play2 = self.client.post(f'/api/v1/music/library/{tid}/play')
+        self.assertEqual(r_play2.status_code, 200)
+        self.assertEqual(r_play2.json()['upgrade_job_id'], p1['upgrade_job_id'])
+        self.assertEqual(len(self.fake_db.background_jobs), 1)
+
+        # 3. 后台队列处理器执行：首个 30s 残片候选被校验拦截，顺延下载合法无损 FLAC 并自动替换、删除旧 MP3
+        cands = [
+            {
+                'source_id': 'MiguMusicClient', 'source_short': '咪咕', 'region': 'cn',
+                'song_name': '晴天', 'url': 'https://example.test/clip30s.flac', 'ext': 'flac',
+                'size_bytes': 12_000_000, 'lyric': '', 'headers': {}, 'cookies': {},
+                'match_score': 95.0, 'quality_score': (4, 12_000_000),
+            },
+            {
+                'source_id': 'KuwoMusicClient', 'source_short': '酷我', 'region': 'cn',
+                'song_name': '晴天', 'url': 'https://example.test/real_lossless.flac', 'ext': 'flac',
+                'size_bytes': 35_000_000, 'lyric': '', 'headers': {}, 'cookies': {},
+                'match_score': 95.0, 'quality_score': (4, 35_000_000),
+            },
+        ]
+
+        def fake_stream(cand, part_path, on_progress=None):
+            part_path.parent.mkdir(parents=True, exist_ok=True)
+            data = b'CLIP' * 100 if 'clip30s' in cand['url'] else b'FLAC_REAL_AUDIO' * 400
+            part_path.write_bytes(data)
+            return len(data)
+
+        def fake_validate(part_path, new_ext, done_bytes, old_row, old_size):
+            if done_bytes < 1000:
+                return False, '下载体积过小，疑似 30 秒残片', {}
+            return True, 'ok', {'duration_sec': 269.0, 'bitrate_kbps': 980, 'sample_rate_hz': 44100}
+
+        job_payload = json.loads(self.fake_db.background_jobs[p1['upgrade_job_id']]['payload'])
+        with mock.patch('app.music_player.resolve_best_quality_candidates', return_value=cands), \
+             mock.patch('app.music_player._stream_download_to_part', side_effect=fake_stream), \
+             mock.patch('app.music_player._validate_upgraded_audio_file', side_effect=fake_validate):
+            res = music_player.process_quality_upgrade_job(job_payload)
+
+        self.assertEqual(res['status'], 'upgraded')
+        self.assertEqual(res['new_ext'], 'flac')
+        self.assertTrue(res['deleted_old_mp3'])
+        # 旧 MP3 已被删除，新 FLAC 与原 .lrc 完好保留
+        self.assertFalse((self.mp3_root / '晴天 - 周杰伦.mp3').exists())
+        self.assertTrue((self.mp3_root / '晴天 - 周杰伦.flac').is_file())
+        self.assertTrue((self.mp3_root / '晴天 - 周杰伦.lrc').is_file())
+
+        # 数据库原 track_id、收藏、备注、多歌单与播放次数全部完好保留且格式已更新为 flac
+        detail = self.client.get(f'/api/v1/music/library/{tid}').json()
+        self.assertEqual(detail['ext'], 'flac')
+        self.assertTrue(detail['lossless'])
+        self.assertTrue(detail['favorite'])
+        self.assertEqual(detail['note'], '保留原备注')
+        self.assertEqual(detail['playlist_ids'], [pl['id']])
+        self.assertEqual(detail['play_count'], 2)
+
+        # 4. 模拟进程重启恢复重放同一任务 -> 幂等跳过不重复下载
+        with mock.patch('app.music_player.resolve_best_quality_candidates') as mock_replay_resolve:
+            replay = music_player.process_quality_upgrade_job(job_payload)
+        self.assertEqual(replay['status'], 'already_upgraded')
+        mock_replay_resolve.assert_not_called()
+
+        # 5. 已是 FLAC 后再播放不再入队，且 /api/v1/music/upgrades 可正常查询队列
+        r_play3 = self.client.post(f'/api/v1/music/library/{tid}/play')
+        self.assertEqual(r_play3.json()['upgrade_state'], 'not_needed')
+        r_list = self.client.get('/api/v1/music/upgrades')
+        self.assertEqual(r_list.status_code, 200)
+        self.assertEqual(len(r_list.json()['items']), 1)
+
+    def test_play_mp3_no_higher_quality_keeps_old_mp3_and_respects_cooldown(self):
+        """无更高品质音源（或仅有伴奏/同质 MP3）时不下载不动原文件；24 小时内冷却不刷源，手动右键可强制复查。"""
+        r_up = self.client.post(
+            '/api/v1/music/library/upload',
+            files=[('files', ('孤勇者 - 陈奕迅.mp3', b'MP3_320K' * 1000, 'audio/mpeg'))],
+        )
+        tid = r_up.json()['items'][0]['id']
+        self.fake_db.tracks[tid]['bitrate_kbps'] = 320
+
+        r_play = self.client.post(f'/api/v1/music/library/{tid}/play')
+        jid = r_play.json()['upgrade_job_id']
+        job_payload = json.loads(self.fake_db.background_jobs[jid]['payload'])
+
+        bad_or_same_cands = [
+            {
+                'source_id': 'KuwoMusicClient', 'source_short': '酷我', 'region': 'cn',
+                'song_name': '孤勇者 (伴奏)', 'url': 'https://example.test/inst.flac', 'ext': 'flac',
+                'size_bytes': 30_000_000, 'lyric': '', 'headers': {}, 'cookies': {},
+                'match_score': 90.0, 'quality_score': (4, 30_000_000),
+            },
+            {
+                'source_id': 'NeteaseMusicClient', 'source_short': '网易云', 'region': 'cn',
+                'song_name': '孤勇者', 'url': 'https://example.test/same320.mp3', 'ext': 'mp3',
+                'size_bytes': 9_000_000, 'lyric': '', 'headers': {}, 'cookies': {},
+                'match_score': 95.0, 'quality_score': (3, 9_000_000),
+            },
+        ]
+        with mock.patch('app.music_player.resolve_best_quality_candidates', return_value=bad_or_same_cands), \
+             mock.patch('app.music_player._stream_download_to_part') as mock_dl:
+            res = music_player.process_quality_upgrade_job(job_payload)
+        self.assertEqual(res['status'], 'no_higher_quality')
+        mock_dl.assert_not_called()
+        self.assertTrue((self.mp3_root / '孤勇者 - 陈奕迅.mp3').is_file())
+
+        # 标记完成后 24 小时内自动播放命中冷却不重入队，但手动触发 force=true 可重新入队
+        self.fake_db.background_jobs[jid]['state'] = 'completed'
+        r_cool = self.client.post(f'/api/v1/music/library/{tid}/play')
+        self.assertEqual(r_cool.json()['upgrade_state'], 'cooldown')
+        self.assertEqual(len(self.fake_db.background_jobs), 1)
+
+        r_manual = self.client.post(f'/api/v1/music/library/{tid}/upgrade-quality?force=true')
+        self.assertEqual(r_manual.status_code, 202)
+        self.assertEqual(r_manual.json()['upgrade_state'], 'queued')
+        self.assertEqual(len(self.fake_db.background_jobs), 2)
+
     def test_frontend_renamed_to_home_with_charts_section(self):
-        """验证前端首页四榜 2×2 双列卡片内再分两列、去行内按钮、双击试听与自定义深色右键菜单，符合合规约束。"""
+        """验证前端首页四榜 2×2 双列卡片内再分两列、去行内按钮、全页面接管右键菜单及高品自动升级联动。"""
         html = self.client.get('/music').text
         css = self.client.get('/music/static/style.css').text
         js = self.client.get('/music/static/app.js').text
@@ -411,13 +550,19 @@ class MusicChartsTests(unittest.TestCase):
         self.assertIn('id="chartsSection"', html)
         self.assertIn('id="refreshChartsBtn"', html)
         self.assertIn('id="trackContextMenu"', html)
+        self.assertIn('id="upgradeList"', html)
         # 外层 .charts-grid 与内层 .chart-list 均采用双列排布
         self.assertGreaterEqual(css.count('grid-template-columns:repeat(2,minmax(0,1fr))'), 2)
-        # 已去掉排行榜行内试听/下载按钮，改由双击试听 + 右键下载/添加收藏夹
+        # 已去掉排行榜行内试听/下载按钮，改由双击试听 + 全局接管右键操作全部歌曲
         self.assertNotIn('chart-actions', js)
         self.assertNotIn('c-play', js)
         self.assertNotIn('c-dl', js)
+        self.assertIn("document.addEventListener('contextmenu'", js)
         self.assertIn('openTrackContextMenu', js)
+        self.assertIn('openPlaylistContextMenu', js)
+        self.assertIn('buildContextTargetFromPlayable', js)
+        self.assertIn('pollQualityUpgrades', js)
+        self.assertIn('/upgrade-quality', js)
         self.assertIn('collectRemoteTrack', js)
         self.assertIn('skip_if_exists: true', js)
         self.assertIn('/charts/refresh', js)

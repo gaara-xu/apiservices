@@ -26,6 +26,7 @@ class FakeMusicDB:
         self.tracks: dict[str, dict] = {}
         self.playlists: dict[int, dict] = {}
         self.playlist_items: dict[tuple[int, str], dict] = {}
+        self.background_jobs: dict[str, dict] = {}
         self.next_pl_id = 1
 
     def connect(self):
@@ -251,6 +252,45 @@ class _FakeCursor:
             if (pid, tid) not in self.db.playlist_items:
                 self.db.playlist_items[(pid, tid)] = {'playlist_id': pid, 'track_id': tid, 'position': pos}
                 self.rowcount = 1
+        elif s.startswith('INSERT IGNORE INTO background_jobs('):
+            jid, kind, group_id, payload = params
+            if jid not in self.db.background_jobs:
+                from datetime import datetime
+                now_str = datetime.now().isoformat(sep=' ', timespec='seconds')
+                self.db.background_jobs[jid] = {
+                    'id': jid,
+                    'kind': kind,
+                    'group_id': group_id,
+                    'payload': payload,
+                    'state': 'pending',
+                    'result': None,
+                    'error': None,
+                    'attempts': 0,
+                    'created_at': now_str,
+                    'updated_at': now_str,
+                }
+                self.rowcount = 1
+        elif s.startswith("SELECT id, state FROM background_jobs WHERE kind=%s AND group_id=%s AND state IN ('pending','running')"):
+            kind, gid = params
+            matched = [
+                {'id': j['id'], 'state': j['state']}
+                for j in self.db.background_jobs.values()
+                if j['kind'] == kind and j['group_id'] == gid and j['state'] in ('pending', 'running')
+            ]
+            self._rows = matched[:1]
+        elif s.startswith("SELECT id, payload, updated_at FROM background_jobs WHERE kind=%s AND group_id=%s AND state='completed'"):
+            kind, gid = params
+            matched = [
+                {'id': j['id'], 'payload': j['payload'], 'updated_at': j['updated_at']}
+                for j in self.db.background_jobs.values()
+                if j['kind'] == kind and j['group_id'] == gid and j['state'] == 'completed'
+            ]
+            self._rows = matched[:1]
+        elif s.startswith('SELECT id, group_id, payload, state, result, error, attempts, created_at, updated_at FROM background_jobs WHERE kind='):
+            kind, limit = params[0], int(params[1])
+            matched = [dict(j) for j in self.db.background_jobs.values() if j['kind'] == kind]
+            matched.sort(key=lambda x: str(x.get('updated_at') or ''), reverse=True)
+            self._rows = matched[:limit]
         elif s.startswith('DELETE FROM music_playlist_items WHERE playlist_id='):
             pid, tid = int(params[0]), params[1]
             if (pid, tid) in self.db.playlist_items:

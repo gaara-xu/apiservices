@@ -232,13 +232,18 @@
     <ul class="drawer-list" id="queueList"></ul>
   </aside>
 
-  <!-- 右侧抽屉：下载任务进度 -->
+  <!-- 右侧抽屉：下载与后台高品自动升级队列 -->
   <aside class="side-drawer" id="dlDrawer" hidden>
     <div class="drawer-head">
-      <strong>下载进度（自动保存至 /mp3）</strong>
+      <strong>下载与高品自动升级队列</strong>
       <button type="button" class="icon-btn" id="closeDlBtn" aria-label="关闭下载面板">✕</button>
     </div>
     <ul class="drawer-list" id="dlList"></ul>
+    <div class="drawer-subhead" id="upgradeQueueHead" hidden>
+      <span>MP3 自动高品升级队列</span>
+      <span class="nav-badge" id="upgradeQueueBadge">0</span>
+    </div>
+    <ul class="drawer-list upgrade-list" id="upgradeList" hidden></ul>
   </aside>
 
   <!-- 自定义深色弹窗：50 个免登录音乐源分组选择器 -->
@@ -365,7 +370,7 @@
     </div>
   </dialog>
 
-  <!-- 自定义纯深色右键上下文菜单（下载 / 添加进收藏夹） -->
+  <!-- 自定义纯深色全局右键上下文菜单（覆盖全部歌曲与歌单操作） -->
   <div class="ctx-menu" id="trackContextMenu" role="menu" hidden></div>
 
   <audio id="audio" preload="metadata"></audio>

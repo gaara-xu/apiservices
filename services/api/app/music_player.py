@@ -24,6 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 import httpx
 from pydantic import BaseModel, Field
 
+from . import background
 from .db import connect
 from .music_charts import (
     CHART_DEF_MAP,
@@ -1981,22 +1982,106 @@ def set_track_playlists(track_id: str, body: TrackPlaylistsBody):
 
 @router.post('/api/v1/music/library/{track_id}/play')
 def record_track_play(track_id: str):
-    """记录本地曲库歌曲的一次播放，递增播放次数并刷新最近播放时间。"""
+    """记录本地曲库歌曲的一次播放，递增播放次数并刷新最近播放时间；若当前曲目为 MP3，则自动向共用持久后台队列投递高品寻源升级任务。"""
     now = datetime.now(BEIJING_TZ).replace(tzinfo=None)
+    upgrade_info: dict[str, Any] = {'upgrade_job_id': None, 'upgrade_state': 'not_needed'}
     with connect() as conn, conn.cursor() as cur:
-        _get_track_or_404(cur, track_id)
+        row = _get_track_or_404(cur, track_id)
         cur.execute(
             'UPDATE music_tracks SET play_count=play_count+1, last_played_at=%s WHERE id=%s',
             (now, track_id),
         )
         cur.execute('SELECT play_count, last_played_at FROM music_tracks WHERE id=%s', (track_id,))
         stat = cur.fetchone()
+        if str(row.get('ext') or '').lower() == 'mp3':
+            try:
+                upgrade_info = _enqueue_quality_upgrade_in_tx(cur, row, force=False)
+            except Exception:
+                logging.debug('播放 MP3 时投递高品升级队列失败，跳过不影响播放', exc_info=True)
+                upgrade_info = {'upgrade_job_id': None, 'upgrade_state': 'error'}
         conn.commit()
     return {
         'track_id': track_id,
         'play_count': int(stat['play_count'] or 0),
         'last_played_at': _format_dt(stat.get('last_played_at')),
+        'upgrade_job_id': upgrade_info.get('upgrade_job_id'),
+        'upgrade_state': upgrade_info.get('upgrade_state', 'not_needed'),
     }
+
+
+@router.post('/api/v1/music/library/{track_id}/upgrade-quality', status_code=202)
+def trigger_track_quality_upgrade(track_id: str, force: bool = Query(True)):
+    """手动触发单个 MP3 曲目的高品音源查找与后台自动升级替换（复用共用持久后台队列）。"""
+    with connect() as conn, conn.cursor() as cur:
+        row = _get_track_or_404(cur, track_id)
+        ext = str(row.get('ext') or '').lower()
+        if ext in LOSSLESS_EXTS:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    'track_id': track_id,
+                    'upgrade_job_id': None,
+                    'upgrade_state': 'already_lossless',
+                    'message': f'当前曲目已是无损格式（{ext.upper()}），无需升级',
+                },
+            )
+        if ext != 'mp3':
+            return JSONResponse(
+                status_code=200,
+                content={
+                    'track_id': track_id,
+                    'upgrade_job_id': None,
+                    'upgrade_state': 'not_needed',
+                    'message': f'当前格式为 {ext.upper()}，自动高品升级仅针对 MP3 曲目',
+                },
+            )
+        info = _enqueue_quality_upgrade_in_tx(cur, row, force=force)
+        conn.commit()
+    return {
+        'track_id': track_id,
+        'upgrade_job_id': info.get('upgrade_job_id'),
+        'upgrade_state': info.get('upgrade_state'),
+        'message': '已加入后台自动高品查找与升级队列' if info.get('upgrade_state') in ('queued', 'running') else '近期已检查过该曲目',
+    }
+
+
+@router.get('/api/v1/music/upgrades')
+def list_quality_upgrades(limit: int = Query(30, ge=1, le=100)):
+    """查询共用持久后台队列中音乐 MP3 自动高品升级任务的状态、进度与替换结果。"""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, group_id, payload, state, result, error, attempts, created_at, updated_at "
+            "FROM background_jobs WHERE kind=%s ORDER BY updated_at DESC, created_at DESC LIMIT %s",
+            (UPGRADE_JOB_KIND, limit),
+        )
+        rows = cur.fetchall()
+    items: list[dict[str, Any]] = []
+    active_count = 0
+    for row in rows:
+        payload = json.loads(row['payload']) if isinstance(row.get('payload'), str) else (row.get('payload') or {})
+        result = json.loads(row['result']) if isinstance(row.get('result'), str) else (row.get('result') or {})
+        state = str(row.get('state') or 'pending')
+        if state in ('pending', 'running'):
+            active_count += 1
+        track_ref = row.get('group_id') or payload.get('track_id')
+        live = DOWNLOADS.get(f"upgrade-{row['id']}") or (DOWNLOADS.get(f"upgrade-{track_ref}") if track_ref else None) or {}
+        items.append({
+            'job_id': row['id'],
+            'track_id': track_ref,
+            'title': payload.get('title') or result.get('title') or '',
+            'artist': payload.get('artist') or result.get('artist') or '',
+            'state': state,
+            'stage': live.get('stage') or result.get('status') or state,
+            'downloaded': int(live.get('downloaded') or 0),
+            'total': int(live.get('total') or 0),
+            'speed': float(live.get('speed') or 0),
+            'result': result or None,
+            'error': row.get('error'),
+            'attempts': int(row.get('attempts') or 0),
+            'created_at': _format_dt(row.get('created_at')),
+            'updated_at': _format_dt(row.get('updated_at')),
+        })
+    return {'active_count': active_count, 'items': items}
 
 
 @router.post('/api/v1/music/library/upload', status_code=201)
@@ -2372,3 +2457,366 @@ def reorder_playlist(playlist_id: int, body: PlaylistOrderBody):
             )
         conn.commit()
     return {'playlist_id': playlist_id, 'count': len(body.track_ids)}
+
+
+# ---------------------------------------------------------------------------
+# MP3 播放自动高品寻源与共用持久后台队列升级替换（music.quality_upgrade）
+# ---------------------------------------------------------------------------
+UPGRADE_JOB_KIND = 'music.quality_upgrade'
+UPGRADE_COOLDOWN_HOURS = 24
+_UPGRADE_BAD_KEYWORDS = ('伴奏', '铃声', '试听版', '纯音乐版', 'live', 'dj', '翻唱', 'remix', '现场', '片段')
+
+
+def _enqueue_quality_upgrade_in_tx(cur, track_row: dict[str, Any], force: bool = False) -> dict[str, Any]:
+    """在当前事务内幂等提交 MP3 高品寻源升级任务至共用 background_jobs 队列，避免重复入队与频繁刷源。"""
+    track_id = str(track_row['id'])
+    ext = str(track_row.get('ext') or '').lower()
+    if ext != 'mp3':
+        return {'upgrade_job_id': None, 'upgrade_state': 'not_needed'}
+
+    # 若磁盘文件不存在或歌名过短无辨识度，则跳过自动升级防止错换
+    rel_path = str(track_row.get('rel_path') or '')
+    disk_path = resolve_mp3_path(rel_path) if rel_path else None
+    if not disk_path or not disk_path.is_file():
+        return {'upgrade_job_id': None, 'upgrade_state': 'missing_file'}
+    norm_title = normalize_text(track_row.get('title'))
+    if not force and (len(norm_title) < 2 or norm_title.isdigit()):
+        return {'upgrade_job_id': None, 'upgrade_state': 'not_needed'}
+
+    # 1. 已有等待中或执行中的同曲目任务，直接复用不重复入队
+    cur.execute(
+        "SELECT id, state FROM background_jobs WHERE kind=%s AND group_id=%s AND state IN ('pending','running') "
+        "ORDER BY created_at DESC LIMIT 1",
+        (UPGRADE_JOB_KIND, track_id),
+    )
+    active = cur.fetchone()
+    if active:
+        return {'upgrade_job_id': active['id'], 'upgrade_state': active['state']}
+
+    # 2. 自动播放触发时检查 24 小时冷却期（文件未变更且近期已检查过，避免循环播放反复查源）
+    if not force:
+        cur.execute(
+            "SELECT id, payload, updated_at FROM background_jobs WHERE kind=%s AND group_id=%s AND state='completed' "
+            "ORDER BY updated_at DESC LIMIT 1",
+            (UPGRADE_JOB_KIND, track_id),
+        )
+        last_done = cur.fetchone()
+        if last_done:
+            last_payload = json.loads(last_done['payload']) if isinstance(last_done.get('payload'), str) else (last_done.get('payload') or {})
+            same_mtime = int(last_payload.get('file_mtime_ns') or 0) == int(track_row.get('file_mtime_ns') or 0)
+            updated_at = last_done.get('updated_at')
+            in_cooldown = False
+            if isinstance(updated_at, datetime):
+                ref_now = datetime.now(updated_at.tzinfo) if updated_at.tzinfo else datetime.now()
+                in_cooldown = (ref_now - updated_at) < timedelta(hours=UPGRADE_COOLDOWN_HOURS)
+            elif isinstance(updated_at, str) and updated_at:
+                try:
+                    dt_val = datetime.fromisoformat(updated_at.replace('Z', '+00:00'))
+                    ref_now = datetime.now(dt_val.tzinfo) if dt_val.tzinfo else datetime.now()
+                    in_cooldown = (ref_now - dt_val) < timedelta(hours=UPGRADE_COOLDOWN_HOURS)
+                except ValueError:
+                    in_cooldown = False
+            if same_mtime and in_cooldown:
+                return {'upgrade_job_id': last_done['id'], 'upgrade_state': 'cooldown'}
+
+    job_id = str(uuid.uuid4())
+    payload = {
+        'job_id': job_id,
+        'track_id': track_id,
+        'title': str(track_row.get('title') or ''),
+        'artist': str(track_row.get('artist') or ''),
+        'album': str(track_row.get('album') or ''),
+        'rel_path': rel_path,
+        'file_mtime_ns': int(track_row.get('file_mtime_ns') or 0),
+        'size_bytes': int(track_row.get('size_bytes') or 0),
+        'bitrate_kbps': int(track_row.get('bitrate_kbps') or 0),
+        'force': bool(force),
+    }
+    background.submit(cur, UPGRADE_JOB_KIND, payload, group_id=track_id, job_id=job_id)
+    return {'upgrade_job_id': job_id, 'upgrade_state': 'queued'}
+
+
+def _is_candidate_strictly_higher_for_mp3(
+    cand: dict[str, Any],
+    old_size_bytes: int,
+    old_bitrate_kbps: int,
+    has_artist: bool,
+    target_title: str,
+) -> bool:
+    """判定在线候选是否严格匹配原曲且音质显著高于当前 MP3（无损优先；原曲 <256kbps 时也接受 320k 高品 MP3）。"""
+    ext = str(cand.get('ext') or '').lower().lstrip('.')
+    if not is_allowed_audio_ext(ext):
+        return False
+    cand_title_l = str(cand.get('song_name') or '').lower()
+    target_title_l = (target_title or '').lower()
+    if cand_title_l:
+        for bad in _UPGRADE_BAD_KEYWORDS:
+            if bad in cand_title_l and bad not in target_title_l:
+                return False
+    mscore = float(cand.get('match_score') or 0.0)
+    # 严格防错换：有歌手必须命中歌手+歌名（>=75），无歌手必须歌名完全匹配（>=60）
+    if has_artist:
+        if mscore < 75.0:
+            return False
+    elif mscore < 60.0:
+        return False
+
+    # 检查候选是否符合无损或高码率升级门槛
+    cand_size = int(cand.get('size_bytes') or 0)
+    if ext in LOSSLESS_EXTS:
+        # 已知文件体积过小（< 5MB 且不高于原 MP3）则疑似假无损/残片，过滤掉
+        if cand_size > 0 and cand_size < 5_000_000 and (old_size_bytes <= 0 or cand_size <= int(old_size_bytes * 1.2)):
+            return False
+        return True
+
+    # 同为 MP3：仅当原曲明确低于高品（< 256kbps）且新候选体积显著更大（大 45% 且至少多 1.5MB）时视作 320k 升级候选
+    if ext == 'mp3' and (old_bitrate_kbps == 0 or old_bitrate_kbps < 256):
+        if cand_size > 0 and old_size_bytes > 0:
+            return cand_size >= 6_000_000 and cand_size > int(old_size_bytes * 1.45) and (cand_size - old_size_bytes) >= 1_500_000
+    return False
+
+
+def _validate_upgraded_audio_file(
+    part_path: Path,
+    new_ext: str,
+    done_bytes: int,
+    old_row: dict[str, Any],
+    old_size_bytes: int,
+) -> tuple[bool, str, dict[str, Any]]:
+    """对刚下载完成的临时高品文件进行二次真实校验：拦截 30 秒残片、损坏文件与未真正提升音质的候选。"""
+    if done_bytes <= 0 or not part_path.is_file():
+        return False, '下载文件为空', {}
+    old_dur = float(old_row.get('duration_sec') or 0.0)
+    old_bitrate = int(old_row.get('bitrate_kbps') or 0)
+    ext_l = new_ext.lower().lstrip('.')
+    is_lossless = ext_l in LOSSLESS_EXTS
+
+    # 对正常长度歌曲（>= 45 秒）做基本体积底线防护
+    if old_dur >= 45.0:
+        min_bytes = 3_000_000 if is_lossless else 500_000
+        if done_bytes < min_bytes:
+            return False, f'下载体积过小（{done_bytes}B），疑似试听残片', {}
+
+    meta = extract_audio_metadata(part_path, f'{part_path.stem}.{ext_l}')
+    new_dur = float(meta.get('duration_sec') or 0.0)
+    new_bitrate = int(meta.get('bitrate_kbps') or 0)
+
+    # 若 mutagen 正常加载但无法读出有效时长和码率，拒绝覆盖损坏文件
+    if MutagenFile is not None and new_dur <= 0 and new_bitrate <= 0:
+        return False, '无法解析有效音频流信息，疑似损坏或非音频响应', meta
+
+    # 若原曲与新文件均有时长，防止 30 秒试听片段覆盖完整歌曲
+    if old_dur >= 45.0 and new_dur > 0:
+        if new_dur < max(40.0, old_dur * 0.75) or abs(new_dur - old_dur) > max(25.0, old_dur * 0.25):
+            return False, f'时长差异过大（原 {old_dur:.0f}s vs 新 {new_dur:.0f}s），拒绝替换', meta
+
+    if is_lossless:
+        return True, 'ok', meta
+
+    # 同为 MP3 升级：验证真实码率或体积确有显著提升
+    if ext_l == 'mp3':
+        if new_bitrate > 0 and old_bitrate > 0:
+            if new_bitrate >= max(256, old_bitrate + 64) and done_bytes > int(old_size_bytes * 1.2):
+                return True, 'ok', meta
+            return False, f'实测 MP3 码率未显著提升（原 {old_bitrate}k vs 新 {new_bitrate}k）', meta
+        if done_bytes >= 6_000_000 and old_size_bytes > 0 and done_bytes > int(old_size_bytes * 1.45):
+            return True, 'ok', meta
+    return False, '新文件音质未达到高于原 MP3 的升级标准', meta
+
+
+def process_quality_upgrade_job(payload: dict[str, Any]) -> dict[str, Any]:
+    """共用后台队列处理器（music.quality_upgrade）：为正在播放的 MP3 寻源更高品质，自动下载、验证替换并删除旧 MP3，幂等且支持中断恢复。"""
+    track_id = str(payload.get('track_id') or '').strip()
+    if not track_id:
+        return {'status': 'skipped', 'reason': '缺少 track_id'}
+
+    # 1. 幂等检查数据库与磁盘最新状态（防止重启恢复或已升级后重复工作）
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute('SELECT * FROM music_tracks WHERE id=%s', (track_id,))
+        row = cur.fetchone()
+    if not row:
+        return {'status': 'skipped', 'track_id': track_id, 'reason': '曲目已被删除'}
+
+    old_ext = str(row.get('ext') or '').lower()
+    if old_ext != 'mp3':
+        return {'status': 'already_upgraded', 'track_id': track_id, 'ext': old_ext, 'title': row.get('title') or ''}
+
+    old_rel_path = str(row.get('rel_path') or '')
+    old_path = resolve_mp3_path(old_rel_path)
+    if not old_path.is_file():
+        return {'status': 'skipped', 'track_id': track_id, 'reason': '原 MP3 文件不存在'}
+
+    title = str(row.get('title') or '').strip()
+    artist = str(row.get('artist') or '').strip()
+    album = str(row.get('album') or '').strip()
+    has_artist = bool(artist and artist != '未知艺人')
+    old_size = old_path.stat().st_size
+    old_bitrate = int(row.get('bitrate_kbps') or 0)
+    progress_key = f"upgrade-{payload.get('job_id') or track_id}"
+    DOWNLOADS.update(progress_key, status='searching', stage='searching', name=title, downloaded=0, total=0, speed=0)
+
+    # 2. 跨免登录国内主力源自动寻找更高品质候选
+    search_item = {
+        'song_name': title,
+        'singers': artist if has_artist else '',
+        'album': album,
+        'platform': 'kuwo',
+    }
+    candidates = resolve_best_quality_candidates(search_item)
+    higher_cands = [
+        c for c in candidates
+        if _is_candidate_strictly_higher_for_mp3(c, old_size, old_bitrate, has_artist, title)
+    ]
+    if not higher_cands:
+        DOWNLOADS.update(progress_key, status='done', stage='no_higher_quality', name=title, downloaded=0, total=0, speed=0)
+        return {
+            'status': 'no_higher_quality',
+            'track_id': track_id,
+            'title': title,
+            'artist': artist,
+            'old_ext': old_ext,
+            'old_bitrate_kbps': old_bitrate,
+            'old_size_bytes': old_size,
+        }
+
+    # 3. 逐个高品候选自动流式下载至 source/music/tmp/*.part 并严格二次校验
+    part_dir = tmp_dir()
+    part_dir.mkdir(parents=True, exist_ok=True)
+    part_path = part_dir / f'upgrade-{track_id}-{uuid.uuid4().hex[:8]}.part'
+    chosen: dict[str, Any] | None = None
+    chosen_meta: dict[str, Any] = {}
+    done_bytes = 0
+    reject_reasons: list[str] = []
+
+    try:
+        for cand in higher_cands[:4]:
+            cand_ext = str(cand.get('ext') or 'flac').lower().lstrip('.')
+            DOWNLOADS.update(
+                progress_key,
+                status='downloading',
+                stage='downloading',
+                name=f'{title}（升级 {cand_ext.upper()}）',
+                total=int(cand.get('size_bytes') or 0),
+                downloaded=0,
+                speed=0,
+            )
+            try:
+                done = _stream_download_to_part(
+                    cand,
+                    part_path,
+                    on_progress=lambda d, t, sp: DOWNLOADS.update(progress_key, downloaded=d, total=t, speed=sp),
+                )
+            except Exception as exc:
+                part_path.unlink(missing_ok=True)
+                reject_reasons.append(f'{cand.get("source_short", "online")}下载失败:{str(exc)[:80]}')
+                continue
+
+            ok, reason, meta = _validate_upgraded_audio_file(part_path, cand_ext, done, row, old_size)
+            if not ok:
+                part_path.unlink(missing_ok=True)
+                reject_reasons.append(f'{cand.get("source_short", "online")}校验未通过:{reason}')
+                continue
+
+            chosen = cand
+            chosen_meta = meta
+            done_bytes = done
+            break
+
+        if not chosen or done_bytes <= 0:
+            DOWNLOADS.update(progress_key, status='done', stage='no_higher_quality', name=title, downloaded=0, total=0, speed=0)
+            return {
+                'status': 'no_higher_quality',
+                'track_id': track_id,
+                'title': title,
+                'artist': artist,
+                'reasons': reject_reasons[:4],
+            }
+
+        # 4. 持有曲目级互斥锁，原子落盘新文件、更新歌曲总表并删除旧 MP3
+        new_ext = str(chosen.get('ext') or 'flac').lower().lstrip('.')
+        source_short = str(chosen.get('source_short') or 'online')
+        raw_lrc = str(chosen.get('lyric') or '').strip()
+        song_lock = _get_download_song_lock(title, artist)
+        with song_lock:
+            with connect() as conn, conn.cursor() as cur:
+                cur.execute('SELECT * FROM music_tracks WHERE id=%s', (track_id,))
+                latest = cur.fetchone()
+                if not latest:
+                    part_path.unlink(missing_ok=True)
+                    return {'status': 'skipped', 'track_id': track_id, 'reason': '下载期间曲目已被删除'}
+                if str(latest.get('ext') or '').lower() != 'mp3':
+                    part_path.unlink(missing_ok=True)
+                    return {'status': 'already_upgraded', 'track_id': track_id, 'ext': latest.get('ext'), 'title': title}
+
+                cur_old_rel = str(latest['rel_path'])
+                cur_old_path = resolve_mp3_path(cur_old_rel)
+                new_rel_path = Path(cur_old_rel).with_suffix(f'.{new_ext}').as_posix()
+                new_path = resolve_mp3_path(new_rel_path)
+
+                # 若新旧路径不同，先安全落盘新文件；提交数据库成功后再删除旧 MP3，确保故障零丢失
+                wrote_new_separate = (new_path != cur_old_path)
+                _move_part_to_target(part_path, new_path)
+                try:
+                    lrc_target = new_path.with_suffix('.lrc')
+                    lyric_src_override: str | None = None
+                    if raw_lrc and not lrc_target.is_file():
+                        _atomic_write_bytes(lrc_target, raw_lrc.encode('utf-8'), tmp_dir())
+                        lyric_src_override = source_short
+                    updated_row = upsert_track_from_file(
+                        cur,
+                        new_path,
+                        new_rel_path,
+                        source=source_short,
+                        override_title=latest.get('title') or title,
+                        override_artist=latest.get('artist') or artist,
+                        override_album=latest.get('album') or album,
+                        override_lyric_source=lyric_src_override,
+                        preserve_user_meta=True,
+                        replace_track_id=track_id,
+                    )
+                    conn.commit()
+                except Exception:
+                    if wrote_new_separate:
+                        new_path.unlink(missing_ok=True)
+                    raise
+
+                deleted_old_mp3 = False
+                if wrote_new_separate and cur_old_path.is_file():
+                    cur_old_path.unlink(missing_ok=True)
+                    deleted_old_mp3 = not cur_old_path.exists()
+                elif not wrote_new_separate:
+                    deleted_old_mp3 = True
+
+        delete_preview_cache(song_name=title, singers=artist)
+        DOWNLOADS.update(
+            progress_key,
+            status='done',
+            stage='upgraded',
+            name=new_rel_path,
+            ext=new_ext,
+            downloaded=done_bytes,
+            total=done_bytes,
+            speed=0,
+            track_id=track_id,
+        )
+        return {
+            'status': 'upgraded',
+            'track_id': track_id,
+            'title': updated_row.get('title') or title,
+            'artist': updated_row.get('artist') or artist,
+            'old_rel_path': cur_old_rel,
+            'new_rel_path': new_rel_path,
+            'old_ext': 'mp3',
+            'new_ext': new_ext,
+            'old_bitrate_kbps': old_bitrate,
+            'new_bitrate_kbps': int(updated_row.get('bitrate_kbps') or chosen_meta.get('bitrate_kbps') or 0),
+            'old_size_bytes': old_size,
+            'new_size_bytes': done_bytes,
+            'deleted_old_mp3': deleted_old_mp3,
+            'source': source_short,
+        }
+    finally:
+        part_path.unlink(missing_ok=True)
+
+
+background.register(UPGRADE_JOB_KIND, process_quality_upgrade_job)

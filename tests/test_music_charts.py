@@ -691,6 +691,8 @@ class MusicChartsTests(unittest.TestCase):
         self.assertIn('id="bottomLyricBar"', html)
         self.assertIn('id="bottomLyric1"', html)
         self.assertIn('id="bottomLyric2"', html)
+        self.assertIn('id="playModeMenu"', html)
+        self.assertIn('data-play-mode="shuffle"', html)
         # 外层 .charts-grid 与内层 .chart-list 均采用双列排布
         self.assertGreaterEqual(css.count('grid-template-columns:repeat(2,minmax(0,1fr))'), 2)
         # 已去掉排行榜行内试听/下载按钮，改由双击试听 + 全局接管右键操作全部歌曲
@@ -702,6 +704,8 @@ class MusicChartsTests(unittest.TestCase):
         self.assertIn('openPlaylistContextMenu', js)
         self.assertIn('buildContextTargetFromPlayable', js)
         self.assertIn('renderBottomLyricBar', js)
+        self.assertIn('togglePlayModeMenu', js)
+        self.assertIn('selectPlayMode', js)
         self.assertIn('auto_fetch=1', js)
         self.assertIn('refreshDownloadQueues', js)
         self.assertIn('deleteDownloadItem', js)

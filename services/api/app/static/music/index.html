@@ -215,7 +215,15 @@
 
     <div class="player-center">
       <div class="transport">
-        <button type="button" class="ctrl-btn" id="modeBtn" title="切换播放模式">列表循环</button>
+        <div class="mode-picker" id="playModePicker">
+          <button type="button" class="ctrl-btn" id="modeBtn" title="选择播放模式" aria-haspopup="menu" aria-expanded="false">列表循环</button>
+          <div class="mode-menu" id="playModeMenu" role="menu" hidden>
+            <button type="button" class="mode-option" role="menuitemradio" data-play-mode="list_loop"><span>列表循环</span><span class="mode-check"></span></button>
+            <button type="button" class="mode-option" role="menuitemradio" data-play-mode="sequence"><span>顺序播放</span><span class="mode-check"></span></button>
+            <button type="button" class="mode-option" role="menuitemradio" data-play-mode="single_loop"><span>单曲循环</span><span class="mode-check"></span></button>
+            <button type="button" class="mode-option" role="menuitemradio" data-play-mode="shuffle"><span>随机播放</span><span class="mode-check"></span></button>
+          </div>
+        </div>
         <button type="button" class="ctrl-btn icon" id="prevBtn" aria-label="上一首">⏮</button>
         <button type="button" class="ctrl-btn play-btn" id="playBtn" aria-label="播放或暂停">▶</button>
         <button type="button" class="ctrl-btn icon" id="nextBtn" aria-label="下一首">⏭</button>

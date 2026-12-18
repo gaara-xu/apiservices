@@ -251,7 +251,7 @@ function toPlayableTrack(kind, item) {
  * ========================================================================= */
 
 /**
- * 更新播放模式按钮文案并持久化至 localStorage。
+ * 更新播放模式按钮文案、向上弹出菜单选中状态并持久化至 localStorage。
  */
 function renderPlayMode() {
   const mode = PLAY_MODES.find((m) => m.id === state.playMode) || PLAY_MODES[0];
@@ -259,6 +259,45 @@ function renderPlayMode() {
   localStorage.setItem('music_play_mode', mode.id);
   $('#modeBtn').textContent = mode.label;
   $('#modeBtn').classList.toggle('active', mode.id !== 'sequence');
+  document.querySelectorAll('#playModeMenu .mode-option').forEach((opt) => {
+    const selected = opt.dataset.playMode === mode.id;
+    opt.classList.toggle('selected', selected);
+    opt.setAttribute('aria-checked', selected ? 'true' : 'false');
+    const chk = opt.querySelector('.mode-check');
+    if (chk) chk.textContent = selected ? '✓' : '';
+  });
+}
+
+/**
+ * 展开或收起播放模式向上弹出选择列表。
+ */
+function togglePlayModeMenu(forceOpen = null) {
+  const menu = $('#playModeMenu');
+  const btn = $('#modeBtn');
+  if (!menu || !btn) return;
+  const nextOpen = forceOpen === null ? menu.hidden : !!forceOpen;
+  menu.hidden = !nextOpen;
+  btn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+}
+
+/**
+ * 收起播放模式向上弹出选择列表。
+ */
+function closePlayModeMenu() {
+  togglePlayModeMenu(false);
+}
+
+/**
+ * 直接切换为指定播放模式并收起小列表。
+ */
+function selectPlayMode(modeId) {
+  const target = PLAY_MODES.find((m) => m.id === modeId);
+  if (!target) return;
+  state.playMode = target.id;
+  renderPlayMode();
+  if (state.playMode === 'shuffle') rebuildShuffleOrder(state.queueIndex);
+  closePlayModeMenu();
+  showToast(`播放模式：${target.label}`);
 }
 
 /**
@@ -2954,14 +2993,18 @@ function initEvents() {
     if (state.currentTrack?.kind === 'library') openLyricEditor(state.currentTrack.raw);
   };
 
-  // 底部播放控制与抽屉
-  $('#modeBtn').onclick = () => {
-    const idx = PLAY_MODES.findIndex((m) => m.id === state.playMode);
-    state.playMode = PLAY_MODES[(idx + 1) % PLAY_MODES.length].id;
-    renderPlayMode();
-    if (state.playMode === 'shuffle') rebuildShuffleOrder(state.queueIndex);
-    showToast(`播放模式：${$('#modeBtn').textContent}`);
+  // 底部播放控制与抽屉（点击播放模式向上弹出列表直选）
+  $('#modeBtn').onclick = (e) => {
+    e.stopPropagation();
+    closeTrackContextMenu();
+    togglePlayModeMenu();
   };
+  document.querySelectorAll('#playModeMenu .mode-option').forEach((opt) => {
+    opt.onclick = (e) => {
+      e.stopPropagation();
+      selectPlayMode(opt.dataset.playMode);
+    };
+  });
   $('#playBtn').onclick = () => {
     if (!state.currentTrack) {
       if (state.queue.length) loadAndPlayTrack(state.queue[0]);
@@ -3027,6 +3070,7 @@ function initEvents() {
     }
     e.preventDefault();
     closeTrackContextMenu();
+    closePlayModeMenu();
   });
 
   // 底部正在播放栏与纯歌词页歌曲信息卡右键也可直接操作当前播放曲目
@@ -3049,19 +3093,24 @@ function initEvents() {
   bindCurrentTrackContextMenu($('.stage-info'));
   bindCurrentTrackContextMenu($('#bottomLyricBar'));
 
-  // 全局右键菜单自动收起（外部点击 / 滚动 / 缩放 / Esc）
+  // 全局右键菜单与播放模式弹层自动收起（外部点击 / 滚动 / 缩放 / Esc）
   document.addEventListener('click', (e) => {
     const menu = $('#trackContextMenu');
     if (menu && !menu.hidden && !menu.contains(e.target)) closeTrackContextMenu();
+    const picker = $('#playModePicker');
+    const modeMenu = $('#playModeMenu');
+    if (modeMenu && !modeMenu.hidden && picker && !picker.contains(e.target)) closePlayModeMenu();
   });
-  $('#contentScroll').addEventListener('scroll', closeTrackContextMenu, { passive: true });
-  window.addEventListener('resize', closeTrackContextMenu);
+  $('#contentScroll').addEventListener('scroll', () => { closeTrackContextMenu(); closePlayModeMenu(); }, { passive: true });
+  window.addEventListener('resize', () => { closeTrackContextMenu(); closePlayModeMenu(); });
 
   // 全局快捷键与页面卸载资源释放
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       const menu = $('#trackContextMenu');
       if (menu && !menu.hidden) { closeTrackContextMenu(); return; }
+      const modeMenu = $('#playModeMenu');
+      if (modeMenu && !modeMenu.hidden) { closePlayModeMenu(); return; }
       if (!$('#lyricsStage').hidden) toggleLyricsStage(false);
     }
     if (['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;

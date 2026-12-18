@@ -180,8 +180,16 @@ class _FakeCursor:
             self._rows = [{'id': tid} for tid in self.db.tracks]
         elif s.startswith('SELECT id, rel_path, lyric_rel_path, file_mtime_ns'):
             self._rows = [dict(t) for t in self.db.tracks.values()]
+        elif s.startswith('SELECT * FROM music_tracks ORDER BY created_at DESC'):
+            rows = [dict(t) for t in self.db.tracks.values()]
+            rows.sort(key=lambda x: x.get('id', ''))
+            rows.sort(key=lambda x: str(x.get('created_at') or ''), reverse=True)
+            self._rows = rows
         elif s.startswith('SELECT * FROM music_tracks ORDER BY'):
-            self._rows = [dict(t) for t in self.db.tracks.values()]
+            rows = [dict(t) for t in self.db.tracks.values()]
+            rows.sort(key=lambda x: x.get('id', ''))
+            rows.sort(key=lambda x: str(x.get('updated_at') or ''), reverse=True)
+            self._rows = rows
         elif s.startswith('DELETE FROM music_tracks WHERE id='):
             tid = params[0]
             if tid in self.db.tracks:

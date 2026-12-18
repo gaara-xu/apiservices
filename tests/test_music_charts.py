@@ -644,6 +644,35 @@ class MusicChartsTests(unittest.TestCase):
         self.assertEqual(r_clear_done.json()['deleted_total'], 2)
         self.assertEqual(self.client.get('/api/v1/music/downloads').json()['total'], 0)
 
+    def test_playing_library_track_keeps_list_order_without_moving_to_top(self):
+        """播放本地曲库中的非首行歌曲（含更新播放次数/自动补歌词/收藏）时，列表顺序保持不变不置顶。"""
+        r_up = self.client.post(
+            '/api/v1/music/library/upload',
+            files=[
+                ('files', ('第一首 - 甲.mp3', b'A' * 300, 'audio/mpeg')),
+                ('files', ('第二首 - 乙.mp3', b'B' * 300, 'audio/mpeg')),
+                ('files', ('第三首 - 丙.mp3', b'C' * 300, 'audio/mpeg')),
+            ],
+        )
+        self.assertEqual(r_up.status_code, 201)
+        items = r_up.json()['items']
+        # 构造不同入库时间，固定列表顺序为 第三首 -> 第二首 -> 第一首
+        self.fake_db.tracks[items[0]['id']]['created_at'] = '2026-12-18 10:00:01'
+        self.fake_db.tracks[items[1]['id']]['created_at'] = '2026-12-18 10:00:02'
+        self.fake_db.tracks[items[2]['id']]['created_at'] = '2026-12-18 10:00:03'
+
+        order_before = [it['id'] for it in self.client.get('/api/v1/music/library').json()['items']]
+        self.assertEqual(order_before, [items[2]['id'], items[1]['id'], items[0]['id']])
+
+        # 播放排在最后的“第一首”并模拟 updated_at 变化（如自动补词或收藏更新）
+        target_id = items[0]['id']
+        self.client.post(f'/api/v1/music/library/{target_id}/play')
+        self.fake_db.tracks[target_id]['updated_at'] = '2026-12-18 23:59:59'
+        self.client.patch(f'/api/v1/music/library/{target_id}', json={'favorite': True})
+
+        order_after = [it['id'] for it in self.client.get('/api/v1/music/library').json()['items']]
+        self.assertEqual(order_after, order_before)
+
     def test_frontend_renamed_to_home_with_charts_section(self):
         """验证前端首页四榜 2×2 双列卡片、全局右键菜单、最底双行歌词条与下载管理视图，符合合规约束。"""
         html = self.client.get('/music').text

@@ -2211,12 +2211,12 @@ def list_or_search_library(
 ):
     """查询 110 歌曲总表（附带每首歌所属全部歌单及扩展信息）；支持歌名/歌词/拼音模糊搜与歌单/收藏/标签筛选。"""
     with connect() as conn, conn.cursor() as cur:
-        cur.execute('SELECT * FROM music_tracks ORDER BY updated_at DESC, id ASC')
+        cur.execute('SELECT * FROM music_tracks ORDER BY created_at DESC, id ASC')
         rows = cur.fetchall()
         if not rows and _has_audio_files_on_disk():
             conn.commit()
             scan_mp3_library()
-            cur.execute('SELECT * FROM music_tracks ORDER BY updated_at DESC, id ASC')
+            cur.execute('SELECT * FROM music_tracks ORDER BY created_at DESC, id ASC')
             rows = cur.fetchall()
         _attach_playlists_to_rows(cur, rows)
 
@@ -2320,7 +2320,7 @@ def record_track_play(track_id: str):
     with connect() as conn, conn.cursor() as cur:
         row = _get_track_or_404(cur, track_id)
         cur.execute(
-            'UPDATE music_tracks SET play_count=play_count+1, last_played_at=%s WHERE id=%s',
+            'UPDATE music_tracks SET play_count=play_count+1, last_played_at=%s, updated_at=updated_at WHERE id=%s',
             (now, track_id),
         )
         cur.execute('SELECT play_count, last_played_at FROM music_tracks WHERE id=%s', (track_id,))

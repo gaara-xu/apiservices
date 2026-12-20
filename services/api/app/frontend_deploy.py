@@ -38,14 +38,21 @@ def submit(project: Project):
         raise
 
 
-# 从对应任务的版本日志读取，兼容旧版自部署的镜像标签。
+# 优先读取项目版本及自部署标签，旧任务从同一次 npm 或 Maven 构建日志提取版本。
 JOB_SELECT = """
     SELECT id,project,state,revision,created_at,finished_at,
-        (SELECT CASE WHEN line LIKE '项目版本：%%' THEN SUBSTRING_INDEX(line,'：',-1)
+        COALESCE((SELECT CASE WHEN line LIKE '项目版本：%%' THEN SUBSTRING_INDEX(line,'：',-1)
                      ELSE SUBSTRING_INDEX(line,'apiserver:',-1) END
          FROM frontend_deploy_logs WHERE job_id=j.id
            AND (line LIKE '项目版本：%%' OR line LIKE '已移交独立辅助容器构建切换 apiserver:%%')
-         ORDER BY id LIMIT 1) AS version
+         ORDER BY id LIMIT 1),
+        (SELECT CASE WHEN j.project='destiny' THEN TRIM(SUBSTRING_INDEX(line,'Building Destiny ',-1))
+                     ELSE SUBSTRING_INDEX(SUBSTRING_INDEX(line,' build',1),'@',-1) END
+         FROM frontend_deploy_logs WHERE job_id=j.id AND (
+             (j.project='adminpage' AND line LIKE '%%> admin@%% build%%')
+             OR (j.project='hman' AND line LIKE '%%> hanman@%% build%%')
+             OR (j.project='destiny' AND line LIKE '[INFO] Building Destiny %%'))
+         ORDER BY id LIMIT 1)) AS version
     FROM frontend_deploy_jobs j
 """
 

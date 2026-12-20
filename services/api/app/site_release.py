@@ -253,38 +253,56 @@ def _read_container_tail(docker, path: str) -> str:
 
 
 def source(project,work,job_id=None,log=None):
-    """用 110 的 GitHub SSH 身份在一次性取源容器拉取固定分支：优先经 Xray 代理，失败时自动回退直连，并支持随时停止。"""
+    """按项目复用上次成功的浅仓库，依次尝试 SSH、备用 443 和直连，只发布远端确认的提交。"""
     repo,branch,_=SITES[project]
     if work.parent != Path('/builds') or not re.fullmatch(r'\.deploy-[a-zA-Z0-9_-]+',work.name):
         raise ValueError('无效的取源工作目录')
     ACTIVE_JOBS.check_cancelled(job_id)
-    script = ('if [ -n "${SSH_PROXY_SCRIPT:-}" ]; then printf "%s" "$SSH_PROXY_SCRIPT" > /tmp/ssh-proxy.js; fi && '
-              'git init -q /tmp/repo && cd /tmp/repo && '
-              'git fetch --quiet --no-tags --depth=1 "$1" "refs/heads/$2" && '
-              'git archive --prefix=source/ --format=tar.gz -o /output/source.tgz FETCH_HEAD && '
-              'git rev-parse FETCH_HEAD > /output/revision')
+    script = """
+if [ -n "${SSH_PROXY_SCRIPT:-}" ]; then printf "%s" "$SSH_PROXY_SCRIPT" > /tmp/ssh-proxy.js; fi
+# 每个项目同时只允许一个取源任务，前次中断的临时仓库不参与本次发布。
+rm -rf /cache/incoming
+git init --bare -q /cache/incoming
+cd /cache/incoming
+if git --git-dir=/cache/current rev-parse --verify HEAD >/dev/null 2>&1; then
+    git fetch -q --no-tags --depth=1 file:///cache/current HEAD:refs/heads/base
+fi
+git fetch --progress --no-tags --depth=1 "$1" "+refs/heads/$2:refs/heads/source"
+git symbolic-ref HEAD refs/heads/source
+git archive --prefix=source/ --format=tar.gz -o /output/source.tgz HEAD
+git rev-parse HEAD > /output/revision
+git update-ref -d refs/heads/base
+cd /cache
+rm -rf current
+mv incoming current
+"""
     attempts = _plan_source_attempts()
     transport=httpx.HTTPTransport(uds='/var/run/docker.sock')
     last_code=1
-    with httpx.Client(transport=transport,base_url='http://docker',trust_env=False,timeout=150) as docker:
+    with httpx.Client(transport=transport,base_url='http://docker',trust_env=False,timeout=660) as docker:
         for idx, proxy in enumerate(attempts, start=1):
             ACTIVE_JOBS.check_cancelled(job_id)
             mode_desc = f'SSH 经 Xray 代理 {proxy[0]}://{proxy[1]}:{proxy[2]}' if proxy else 'SSH 直连'
+            ssh = build_git_ssh_command(proxy)
+            if idx == 2:
+                ssh += ' -o HostName=ssh.github.com -p 443 -o HostKeyAlias=github.com'
+                mode_desc += '，备用端口 443'
             if log:
                 log(f'第 {idx}/{len(attempts)} 次拉取源码（{mode_desc}）')
             env = [
                 'GIT_TERMINAL_PROMPT=0',
-                'GIT_SSH_COMMAND=' + build_git_ssh_command(proxy),
+                'GIT_SSH_COMMAND=' + ssh,
             ]
             if proxy:
                 env.append('SSH_PROXY_SCRIPT=' + _SSH_PROXY_JS)
             config = {
                 'Image':'node:18',
-                'Entrypoint':['timeout','-k','5','120','sh','-ec'],
+                'Entrypoint':['timeout','-k','5','600','sh','-ec'],
                 'Cmd':[script,'git-source',f'git@github.com:gaara-xu/{repo}.git',branch],
                 'Env':env,
                 'HostConfig':{'NetworkMode':'host','ReadonlyRootfs':True,'Tmpfs':{'/tmp':'rw,nosuid,nodev'},
                               'Binds':['/root/.ssh/id_rsa:/identity:ro','/root/.ssh/known_hosts:/known_hosts:ro',
+                                       f'/gaara/APIservicesResource/git-cache/{project}:/cache:rw',
                                        f'/gaara/Code/staticPage/{work.name}:/output:rw'],
                               'LogConfig':{'Type':'json-file','Config':{'max-size':'19m','max-file':'1'}}}}
             created=docker.post('/containers/create',json=config)

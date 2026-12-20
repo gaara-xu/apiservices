@@ -253,7 +253,7 @@ def _read_container_tail(docker, path: str) -> str:
 
 
 def source(project,work,job_id=None,log=None):
-    """按项目复用上次成功的浅仓库，依次尝试 SSH、备用 443 和直连，只发布远端确认的提交。"""
+    """HMan 和 apiserver 基于缓存分支执行快进拉取，其他项目沿用浅取源，成功后再替换缓存。"""
     repo,branch,_=SITES[project]
     if work.parent != Path('/builds') or not re.fullmatch(r'\.deploy-[a-zA-Z0-9_-]+',work.name):
         raise ValueError('无效的取源工作目录')
@@ -262,16 +262,31 @@ def source(project,work,job_id=None,log=None):
 if [ -n "${SSH_PROXY_SCRIPT:-}" ]; then printf "%s" "$SSH_PROXY_SCRIPT" > /tmp/ssh-proxy.js; fi
 # 每个项目同时只允许一个取源任务，前次中断的临时仓库不参与本次发布。
 rm -rf /cache/incoming
-git init --bare -q /cache/incoming
-cd /cache/incoming
-if git --git-dir=/cache/current rev-parse --verify HEAD >/dev/null 2>&1; then
-    git fetch -q --no-tags --depth=1 file:///cache/current HEAD:refs/heads/base
+if [ "$3" = hman ] || [ "$3" = apiserver ]; then
+    # 从上一次成功的提交创建独立工作区，兼容旧版裸仓库和新版普通仓库。
+    if git -C /cache/current rev-parse --verify HEAD >/dev/null 2>&1; then
+        git clone --quiet --depth=1 --no-tags file:///cache/current /cache/incoming
+        cd /cache/incoming
+        git checkout -q -B "$2" HEAD
+        git remote set-url origin "$1"
+        git pull --ff-only --no-tags --progress origin "$2"
+        test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
+    else
+        git clone --depth=1 --single-branch --no-tags --branch "$2" --progress "$1" /cache/incoming
+        cd /cache/incoming
+    fi
+else
+    git init --bare -q /cache/incoming
+    cd /cache/incoming
+    if git --git-dir=/cache/current rev-parse --verify HEAD >/dev/null 2>&1; then
+        git fetch -q --no-tags --depth=1 file:///cache/current HEAD:refs/heads/base
+    fi
+    git fetch --progress --no-tags --depth=1 "$1" "+refs/heads/$2:refs/heads/source"
+    git symbolic-ref HEAD refs/heads/source
+    git update-ref -d refs/heads/base
 fi
-git fetch --progress --no-tags --depth=1 "$1" "+refs/heads/$2:refs/heads/source"
-git symbolic-ref HEAD refs/heads/source
 git archive --prefix=source/ --format=tar.gz -o /output/source.tgz HEAD
 git rev-parse HEAD > /output/revision
-git update-ref -d refs/heads/base
 cd /cache
 rm -rf current
 mv incoming current
@@ -298,7 +313,7 @@ mv incoming current
             config = {
                 'Image':'node:18',
                 'Entrypoint':['timeout','-k','5','600','sh','-ec'],
-                'Cmd':[script,'git-source',f'git@github.com:gaara-xu/{repo}.git',branch],
+                'Cmd':[script,'git-source',f'git@github.com:gaara-xu/{repo}.git',branch,project],
                 'Env':env,
                 'HostConfig':{'NetworkMode':'host','ReadonlyRootfs':True,'Tmpfs':{'/tmp':'rw,nosuid,nodev'},
                               'Binds':['/root/.ssh/id_rsa:/identity:ro','/root/.ssh/known_hosts:/known_hosts:ro',

@@ -441,8 +441,22 @@ def publish(dist,target,origin,backup):
         raise
 
 
+def source_version(src, project):
+    """读取本次检出的项目版本，缺少版本信息时仍允许发布。"""
+    import json
+    from xml.etree import ElementTree
+    try:
+        if project == 'apiserver':
+            return (src / 'VERSION').read_text().strip()
+        if project == 'destiny':
+            return ElementTree.parse(src / 'pom.xml').findtext('{*}version')
+        return json.loads((src / 'package.json').read_text()).get('version')
+    except (OSError, ValueError, ElementTree.ParseError, AttributeError):
+        return None
+
+
 async def run(row):
-    """取固定分支后按项目交给 Java 容器或前端静态目录发布流程，各阶段检查停止信号。"""
+    """记录固定分支源码版本后按项目交给 Java 容器或前端静态目录发布流程，各阶段检查停止信号。"""
     project,job=row['project'],row['id']
     ACTIVE_JOBS.check_cancelled(job)
     def sync_log(line):
@@ -455,6 +469,9 @@ async def run(row):
         revision=await asyncio.to_thread(source,project,work,job,sync_log)
         ACTIVE_JOBS.check_cancelled(job)
         await asyncio.to_thread(query,'UPDATE frontend_deploy_jobs SET revision=%s WHERE id=%s',(revision,job))
+        declared_version = source_version(work / 'src', project)
+        if declared_version:
+            await log_line(job, f'项目版本：{declared_version}')
         await log_line(job,f'源码已获取（{revision[:7]}），开始后续构建')
         if project == 'apiserver':
             from .self_release import spawn_self_release

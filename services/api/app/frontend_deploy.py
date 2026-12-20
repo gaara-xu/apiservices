@@ -38,19 +38,31 @@ def submit(project: Project):
         raise
 
 
+# 从对应任务的版本日志读取，兼容旧版自部署的镜像标签。
+JOB_SELECT = """
+    SELECT id,project,state,revision,created_at,finished_at,
+        (SELECT CASE WHEN line LIKE '项目版本：%%' THEN SUBSTRING_INDEX(line,'：',-1)
+                     ELSE SUBSTRING_INDEX(line,'apiserver:',-1) END
+         FROM frontend_deploy_logs WHERE job_id=j.id
+           AND (line LIKE '项目版本：%%' OR line LIKE '已移交独立辅助容器构建切换 apiserver:%%')
+         ORDER BY id LIMIT 1) AS version
+    FROM frontend_deploy_jobs j
+"""
+
+
 @router.get('/jobs')
 def jobs(project: Project, limit:int=Query(20,ge=1,le=100)):
-    """按项目查询最近的部署任务，最多返回三条。"""
+    """按项目查询最近三条部署任务，version 为项目版本号，未知时为 null。"""
     with transaction() as cur:
-        cur.execute('SELECT id,project,state,revision,created_at,finished_at FROM frontend_deploy_jobs WHERE project=%s ORDER BY id DESC LIMIT %s',(project,min(limit,KEEP_RECENT_JOBS)))
+        cur.execute(JOB_SELECT + ' WHERE project=%s ORDER BY id DESC LIMIT %s',(project,min(limit,KEEP_RECENT_JOBS)))
         return cur.fetchall()
 
 
 @router.get('/jobs/{job_id}')
 def job(job_id:int):
-    """查询任务状态、Git 提交号与发布起止时间。"""
+    """查询任务状态、Git 提交号、版本号 version 与发布起止时间，未知版本为 null。"""
     with transaction() as cur:
-        cur.execute('SELECT id,project,state,revision,created_at,finished_at FROM frontend_deploy_jobs WHERE id=%s',(job_id,))
+        cur.execute(JOB_SELECT + ' WHERE id=%s',(job_id,))
         row=cur.fetchone()
         if not row:
             raise HTTPException(404,'部署任务不存在')

@@ -10,11 +10,11 @@ from mac_ai.settings import SERVICE_DIR
 
 class PreferenceTests(unittest.TestCase):
     def test_training_and_pinned_model(self):
-        """两类特征完整学习后可区分样本，停止的候选训练不改变正式模型。"""
+        """验证两类样本和小图降权边界，停止的候选训练不改变正式模型。"""
         with tempfile.TemporaryDirectory(dir=SERVICE_DIR/'runtime') as temporary:
             engine = Mock()
             preference = Preference(engine, temporary, 'http://test')
-            preference.embedding = Mock(side_effect=lambda content: [1.,0.] if content == b'like' else [0.,1.])
+            preference.embedding = Mock(side_effect=lambda content: [1.,0.] if content.startswith(b'like') else [0.,1.])
             run = str(uuid.uuid4())
             self.assertFalse(preference.status()['trained'])
             job = str(uuid.uuid4())
@@ -26,7 +26,15 @@ class PreferenceTests(unittest.TestCase):
             preference.sample(run,str(uuid.uuid4()),'notlike',b'notlike')
             model = preference.finalize(run,2)
             self.assertEqual(model['samples'],2)
-            self.assertEqual(preference.predict(run,b'like')['label'],'like')
+            # 固定模拟特征，验证各档边界按原始字节数降权，训练结果保持一致。
+            original = preference.predict(run, b'like'.ljust(800 * 1024))
+            self.assertEqual(original['label'], 'like')
+            for size, weight in [(300*1024-1, 0.4), (300*1024, 0.6), (500*1024-1, 0.6),
+                                 (500*1024, 0.8), (800*1024-1, 0.8), (800*1024, 1.0)]:
+                result = preference.predict(run, b'like'.ljust(size))
+                expected = original['score'] * weight
+                self.assertAlmostEqual(result['score'], expected)
+                self.assertEqual(result['label'], 'like' if expected >= 0.5 else 'notlike')
             self.assertEqual(preference.predict(run,b'notlike')['label'],'notlike')
             self.assertEqual(preference.finalize(run,2),model)
             stopped = str(uuid.uuid4())

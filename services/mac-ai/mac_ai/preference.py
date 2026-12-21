@@ -175,12 +175,19 @@ class Preference:
         return metadata
 
     def predict(self, version, content):
-        """使用任务固定版本预测喜好，分数未经个人验证集校准。"""
+        """使用固定模型预测喜好，按原始文件字节数降低小图分数，再按阈值分类。"""
         model = json.loads((self.root/(self.identifier(version)+'.json')).read_text())
         vector = np.asarray(self.embedding(content))
         x = (vector - np.asarray(model['mean'])) / model['scale']
         value = float(x @ np.asarray(model['weights']) + model['bias'])
         score = float(1 / (1 + np.exp(-np.clip(value, -30, 30))))
+        size = len(content)
+        if size < 300 * 1024:
+            score *= 0.4
+        elif size < 500 * 1024:
+            score *= 0.6
+        elif size < 800 * 1024:
+            score *= 0.8
         return {'label': 'like' if score >= 0.5 else 'notlike', 'score': score, 'model_version': version}
 
 

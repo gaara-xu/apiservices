@@ -29,7 +29,7 @@ class PreferenceTests(unittest.TestCase):
             # 固定模拟特征，验证 500 KB 以下两档进一步降权及各档边界，训练结果保持一致。
             original = preference.predict(run, b'like'.ljust(800 * 1024))
             self.assertEqual(original['label'], 'like')
-            for size, weight in [(300*1024-1, 0.32), (300*1024, 0.48), (500*1024-1, 0.48),
+            for size, weight in [(300*1024-1, 0.10), (300*1024, 0.30), (500*1024-1, 0.30),
                                  (500*1024, 0.8), (800*1024-1, 0.8), (800*1024, 1.0)]:
                 result = preference.predict(run, b'like'.ljust(size))
                 expected = original['score'] * weight

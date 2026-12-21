@@ -175,7 +175,7 @@ class Preference:
         return metadata
 
     def predict(self, version, content):
-        """使用固定模型预测喜好，按文件大小降权，500 KB 以下两档分别乘 0.32 和 0.48，再按阈值分类。"""
+        """使用固定模型预测喜好，按文件大小降权，500 KB 以下两档分别乘 0.10 和 0.30，再按阈值分类。"""
         model = json.loads((self.root/(self.identifier(version)+'.json')).read_text())
         vector = np.asarray(self.embedding(content))
         x = (vector - np.asarray(model['mean'])) / model['scale']
@@ -183,9 +183,9 @@ class Preference:
         score = float(1 / (1 + np.exp(-np.clip(value, -30, 30))))
         size = len(content)
         if size < 300 * 1024:
-            score *= 0.32
+            score *= 0.10
         elif size < 500 * 1024:
-            score *= 0.48
+            score *= 0.30
         elif size < 800 * 1024:
             score *= 0.8
         return {'label': 'like' if score >= 0.5 else 'notlike', 'score': score, 'model_version': version}

@@ -94,17 +94,27 @@ def humidifier_status(response: Response):
 
 @router.get('/api/v1/home-assistant/humidifier/check-water')
 def check_water(response: Response):
-    """定时任务无需请求体。已关机或水量未知时跳过，开机且水量低于 9% 时请求关机，accepted 仅表示关机请求已受理，烘干以看板倒计时为准。"""
-    status = humidifier_status(response)
+    """无需参数。返回检查时的开关 state、水量 water_level（百分数，未知为 null）、原因 reason 和关机受理结果 accepted。仅开机且水量低于 9% 时请求关机。"""
+    result = {'state': None, 'water_level': None, 'accepted': False}
+    try:
+        status = humidifier_status(response)
+    except HTTPException as exc:
+        response.status_code = exc.status_code
+        return {**result, 'reason': 'status_unavailable', 'detail': exc.detail}
     level = status['water_level']
-    if status['state'] not in ('on', 'off'):
-        raise HTTPException(503, '加湿器状态不可用')
     valid = level is not None and 0 <= level <= 100 and status['water_level_unit'] in (None, '', '%')
-    result = {'water_level': level if valid else None, 'accepted': False}
+    result.update(state=status['state'], water_level=level if valid else None)
+    if status['state'] not in ('on', 'off'):
+        response.status_code = 503
+        return {**result, 'reason': 'device_unavailable', 'detail': '加湿器状态不可用'}
     if status['state'] == 'off':
         return {**result, 'reason': 'already_off'}
     if not valid:
         return {**result, 'reason': 'water_unavailable'}
     if level >= 9:
         return {**result, 'reason': 'water_sufficient'}
-    return {**result, **turn_off(), 'reason': 'low_water'}
+    try:
+        return {**result, **turn_off(), 'reason': 'low_water'}
+    except HTTPException as exc:
+        response.status_code = exc.status_code
+        return {**result, 'reason': 'turn_off_failed', 'detail': exc.detail}

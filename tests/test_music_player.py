@@ -685,6 +685,38 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertEqual(self.client.delete(f'/api/v1/music/library/{track2["id"]}').status_code, 200)
         self.assertEqual(list(self.mp3_root.iterdir()), [])
 
+    def test_restore_missing_audio(self):
+        """扫描保留缺失索引，跳过错误歌手和试听片段，补下载后继续按原 ID 分段播放。"""
+        path = self.mp3_root / '陈小春-街角的晚风.flac'
+        path.write_bytes(b'old')
+        music_player.scan_mp3_library()
+        row = next(iter(self.fake_db.tracks.values()))
+        row.update(title='街角的晚风', artist='陈小春', duration_sec=240, play_count=26)
+        path.unlink()
+        music_player.scan_mp3_library()
+        url = f"/api/v1/music/library/{row['id']}/audio"
+        candidate = dict(song_name=row['title'], singers=row['artist'], ext='mp3', source_short='test')
+        candidates = [dict(candidate, singers='其他歌手'), candidate, candidate]
+
+        def download(song, part):
+            """模拟音源返回完整的临时文件。"""
+            part.parent.mkdir(parents=True, exist_ok=True)
+            return part.write_bytes(b'restored')
+
+        with mock.patch.object(music_player, 'resolve_best_quality_candidates', return_value=candidates), \
+             mock.patch.object(music_player, '_stream_download_to_part', side_effect=download) as fetch, \
+             mock.patch.object(music_player, 'MutagenFile', side_effect=[
+                 types.SimpleNamespace(info=types.SimpleNamespace(length=n), tags=None) for n in (30, 240, 240)
+             ]):
+            response = self.client.get(url, headers={'Range': 'bytes=0-3'})
+            self.assertEqual(response.status_code, 206)
+            self.assertEqual(response.content, b'rest')
+            self.assertEqual(self.client.get(url).content, b'restored')
+            self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(row['play_count'], 26)
+        self.assertEqual(row['rel_path'], path.with_suffix('.mp3').name)
+        self.assertFalse(list(self.state_root.rglob('*.part')))
+
     def test_auto_scan_when_db_empty_and_migration_019_valid(self):
         """当数据库曲库为空但 /mp3 已有音频时，访问曲库自动扫描入库，且 019 迁移语句结构有效。"""
         (self.mp3_root / '陈奕迅 - 富士山下.mp3').write_bytes(b'FAKE_AUDIO_BYTES')

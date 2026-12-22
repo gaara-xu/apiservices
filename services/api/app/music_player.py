@@ -599,7 +599,7 @@ def _has_audio_files_on_disk() -> bool:
 
 
 def scan_mp3_library() -> dict[str, int]:
-    """扫描 /resources/mp3 目录同步新增/变更/移除的音频与 .lrc 文件至 MySQL 歌曲总表，不向目录写入多余文件。"""
+    """扫描 /resources/mp3 目录保留缺失曲目的索引并同步新增或变更的音频与 .lrc 文件至 MySQL 歌曲总表，不向目录写入多余文件。"""
     root = mp3_dir()
     root.mkdir(parents=True, exist_ok=True)
     disk_files: dict[str, Path] = {}
@@ -619,12 +619,7 @@ def scan_mp3_library() -> dict[str, int]:
         cur.execute('SELECT id, rel_path, lyric_rel_path, file_mtime_ns, size_bytes FROM music_tracks')
         existing_map = {row['rel_path']: row for row in cur.fetchall()}
 
-        # 清理磁盘上已不存在的索引项（外键自动级联清理 music_playlist_items）
-        for rel, row in list(existing_map.items()):
-            if rel not in disk_files:
-                cur.execute('DELETE FROM music_tracks WHERE id=%s', (row['id'],))
-                removed += 1
-
+        # 缺失文件在播放时按原 ID 补下载，只有显式删除曲目才移除索引和歌单关系。
         # 增量同步新增或发生改动（音频或配对 .lrc 变化）的文件
         for rel, path in disk_files.items():
             stat = path.stat()
@@ -2197,7 +2192,7 @@ async def download_progress_stream(download_id: str, request: Request):
 # ---------------------------------------------------------------------------
 @router.post('/api/v1/music/library/scan')
 def scan_library():
-    """扫描 /resources/mp3 中全部纯音频与 .lrc 文件，增量同步至 MySQL 歌曲总表。"""
+    """扫描 /resources/mp3 中全部纯音频与 .lrc 文件，增量同步至 MySQL，保留缺失曲目供播放时补下载。"""
     return scan_mp3_library()
 
 
@@ -2528,14 +2523,87 @@ def _get_track_or_404(cur, track_id: str) -> dict[str, Any]:
     return row
 
 
+def _restore_missing_audio(row: dict[str, Any]) -> Path:
+    """串行恢复同一首歌，复用现有音频或下载匹配的完整版本，保留原曲目 ID。"""
+    title = str(row.get('title') or '').strip()
+    artist = str(row.get('artist') or '').strip()
+    track_id = row['id']
+    with _get_download_song_lock(title, artist):
+        with connect() as conn, conn.cursor() as cur:
+            current = _get_track_or_404(cur, track_id)
+        original = resolve_mp3_path(current['rel_path'])
+        if original.is_file():
+            return original
+        if not title or not artist or artist == '未知艺人':
+            raise HTTPException(404, '缺少歌名或歌手，无法自动补下载')
+        existing = _find_existing_song_on_disk(title, artist)
+        if existing:
+            other = existing.get('row') or {}
+            if not other or (normalize_text(other['title']) == normalize_text(title)
+                             and normalize_text(other['artist']) == normalize_text(artist)):
+                return existing['path']
+
+        candidates = resolve_best_quality_candidates({'song_name': title, 'singers': artist})
+        duration = float(current.get('duration_sec') or 0)
+        for candidate in candidates:
+            ext = candidate['ext']
+            if (not is_allowed_audio_ext(ext)
+                    or normalize_text(candidate['song_name']) != normalize_text(title)
+                    or normalize_text(candidate.get('singers')) != normalize_text(artist)):
+                continue
+            target = original.with_suffix('.' + ext)
+            rel = target.relative_to(mp3_dir().resolve()).as_posix()
+            part = tmp_dir() / f'restore-{uuid.uuid4().hex}.part'
+            try:
+                try:
+                    done = _stream_download_to_part(candidate, part)
+                    meta = extract_audio_metadata(part, rel)
+                    seconds = float(meta.get('duration_sec') or 0)
+                    if done <= 0 or seconds <= 0 or (not duration and seconds <= 30):
+                        continue
+                    if duration and abs(seconds - duration) > max(4, duration * 0.05):
+                        continue
+                except (OSError, ValueError, httpx.HTTPError, RuntimeError):
+                    continue
+                with connect() as conn, conn.cursor() as cur:
+                    cur.execute('SELECT * FROM music_tracks WHERE id=%s FOR UPDATE', (track_id,))
+                    latest = cur.fetchone()
+                    if not latest or latest['rel_path'] != current['rel_path']:
+                        raise HTTPException(409, '曲目已变更，请刷新曲库')
+                    if original.is_file():
+                        return original
+                    cur.execute('SELECT id, source, title, artist, album, lyric_source FROM music_tracks WHERE rel_path_hash=%s', (_hash_rel_path(rel),))
+                    owner = cur.fetchone()
+                    if target.exists() or (owner and owner['id'] != track_id):
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    # 同一资源卷内以硬链接原子发布，避免覆盖并发上传的文件。
+                    try:
+                        os.link(part, target)
+                    except FileExistsError:
+                        continue
+                    try:
+                        upsert_track_from_file(cur, target, rel, source=candidate['source_short'],
+                                               preserve_user_meta=True, replace_track_id=track_id)
+                        conn.commit()
+                    except Exception:
+                        if target.exists() and target.samefile(part):
+                            target.unlink()
+                        raise
+                    return target
+            finally:
+                part.unlink(missing_ok=True)
+        raise HTTPException(502, '本地音频缺失，未找到可补下载的匹配音源')
+
+
 @router.get('/api/v1/music/library/{track_id}/audio')
 def serve_local_audio(track_id: str, download: int = Query(0, ge=0, le=1)):
-    """播放（原生支持 Range 拖动）或附件下载 110 本地曲库音频文件。"""
+    """播放或下载本地音频，支持 Range。文件缺失时复用本地同曲或自动补下载，找不到匹配音源返回 502。"""
     with connect() as conn, conn.cursor() as cur:
         row = _get_track_or_404(cur, track_id)
     path = resolve_mp3_path(row['rel_path'])
     if not path.is_file():
-        raise HTTPException(404, '音频文件已在磁盘中被移除，请刷新扫描曲库')
+        path = _restore_missing_audio(row)
     ext = path.suffix.lstrip('.').lower()
     if not is_allowed_audio_ext(ext):
         raise HTTPException(415, '禁止访问非纯音频文件')

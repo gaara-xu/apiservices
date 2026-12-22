@@ -557,7 +557,7 @@ def _quality_rank_score(ext: str, size_bytes: int, preference: str) -> tuple[int
 
 
 def _search_candidates_for_item(item: dict[str, Any], preference: str) -> list[dict[str, Any]]:
-    """跨国内免登录主力源并发搜索榜单曲目，命中理想品质后提前返回，否则按匹配度与目标品质降级排序。"""
+    """跨国内免登录主力源并发搜索并保留歌手供补下载核对，命中理想品质后提前返回，否则按匹配度与目标品质降级排序。"""
     platform = item.get('platform', 'kuwo')
     source_ids = list(_CN_FALLBACK_SOURCES.get(platform, ['KuwoMusicClient', 'NeteaseMusicClient', 'MiguMusicClient', 'QQMusicClient']))
     song_name = str(item.get('song_name') or '').strip()
@@ -624,6 +624,7 @@ def _search_candidates_for_item(item: dict[str, Any], preference: str) -> list[d
                     'source_short': meta.get('short', source_id),
                     'region': meta.get('region', 'cn'),
                     'song_name': str(getattr(song, 'song_name', '') or ''),
+                    'singers': str(getattr(song, 'singers', '') or ''),
                     'url': str(getattr(song, 'download_url')),
                     'ext': ext if is_allowed_audio_ext(ext) else 'mp3',
                     'size_bytes': sbytes,

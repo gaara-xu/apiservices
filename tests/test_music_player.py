@@ -173,6 +173,13 @@ class _FakeCursor:
         elif s.startswith('SELECT * FROM music_tracks WHERE id='):
             row = self.db.tracks.get(params[0])
             self._rows = [dict(row)] if row else []
+        elif s.startswith('SELECT id FROM music_tracks WHERE lyric_rel_path=%s AND id!='):
+            lrc_rel, exclude_tid = params
+            self._rows = [
+                {'id': t['id']}
+                for t in self.db.tracks.values()
+                if t.get('lyric_rel_path') == lrc_rel and t['id'] != exclude_tid
+            ]
         elif s.startswith('SELECT id FROM music_tracks WHERE id='):
             row = self.db.tracks.get(params[0])
             self._rows = [{'id': row['id']}] if row else []
@@ -736,17 +743,140 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertIn('idx_music_playlist_track', stmts[1])
         self.assertIn('UPDATE music_tracks', stmts[2])
 
+    def test_replace_local_track_audio_preserves_meta_playlists_and_lyrics(self):
+        """单曲上传替换音频应原地保留曲目 ID、歌单归属、收藏、播放统计与备注，并安全迁移歌词与清理旧文件。"""
+        r_pl = self.client.post('/api/v1/music/playlists', json={'name': '高品质收藏', 'description': ''})
+        self.assertEqual(r_pl.status_code, 201)
+        pid = r_pl.json()['id']
+
+        r_up = self.client.post(
+            '/api/v1/music/library/upload',
+            data={'playlist_id': str(pid)},
+            files=[
+                ('files', ('周杰伦 - 晴天.mp3', b'OLD_MP3_BYTES', 'audio/mpeg')),
+                ('files', ('周杰伦 - 晴天.lrc', '[00:05.00]故事的小黄花\n'.encode('utf-8'), 'text/plain')),
+            ],
+        )
+        self.assertEqual(r_up.status_code, 201)
+        tid = r_up.json()['items'][0]['id']
+
+        # 设置收藏、自定义标签备注与播放计数
+        r_patch = self.client.patch(
+            f'/api/v1/music/library/{tid}',
+            json={'title': '晴天（自定义）', 'artist': '周杰伦', 'favorite': True, 'tags': '华语,经典', 'note': '待升级无损'},
+        )
+        self.assertEqual(r_patch.status_code, 200)
+        r_play = self.client.post(f'/api/v1/music/library/{tid}/play')
+        self.assertEqual(r_play.status_code, 200)
+
+        # 1. 同干名不同后缀替换（MP3 -> FLAC）：保留原 ID/歌单/收藏/统计/原 .lrc，删除旧 MP3
+        r_rep1 = self.client.post(
+            f'/api/v1/music/library/{tid}/replace',
+            files={'file': ('周杰伦 - 晴天.flac', b'NEW_FLAC_DATA_BYTES', 'audio/flac')},
+        )
+        self.assertEqual(r_rep1.status_code, 200)
+        body1 = r_rep1.json()
+        self.assertEqual(body1['old_file'], '周杰伦 - 晴天.mp3')
+        self.assertEqual(body1['new_file'], '周杰伦 - 晴天.flac')
+        self.assertEqual(body1['old_ext'], 'mp3')
+        self.assertEqual(body1['new_ext'], 'flac')
+        self.assertTrue(body1['deleted_old_file'])
+        tr1 = body1['track']
+        self.assertEqual(tr1['id'], tid)
+        self.assertEqual(tr1['title'], '晴天（自定义）')
+        self.assertEqual(tr1['ext'], 'flac')
+        self.assertTrue(tr1['lossless'])
+        self.assertTrue(tr1['favorite'])
+        self.assertEqual(tr1['play_count'], 1)
+        self.assertEqual(tr1['tags'], '华语,经典')
+        self.assertEqual(tr1['note'], '待升级无损')
+        self.assertEqual(tr1['playlist_ids'], [pid])
+        self.assertTrue(tr1['has_lyric'])
+        self.assertEqual(sorted(p.name for p in self.mp3_root.iterdir()), ['周杰伦 - 晴天.flac', '周杰伦 - 晴天.lrc'])
+
+        r_audio1 = self.client.get(f'/api/v1/music/library/{tid}/audio')
+        self.assertEqual(r_audio1.status_code, 200)
+        self.assertEqual(r_audio1.content, b'NEW_FLAC_DATA_BYTES')
+        self.assertEqual(r_audio1.headers.get('cache-control'), 'no-cache')
+
+        # 2. 更换主文件名替换（FLAC -> WAV）：自动迁移关联 .lrc 并清理旧 FLAC 与旧 .lrc
+        r_rep2 = self.client.post(
+            f'/api/v1/music/library/{tid}/replace',
+            files={'file': ('周杰伦 - 晴天 (Hi-Res).wav', b'HI_RES_WAV_BYTES_V1', 'audio/wav')},
+        )
+        self.assertEqual(r_rep2.status_code, 200)
+        tr2 = r_rep2.json()['track']
+        self.assertEqual(tr2['id'], tid)
+        self.assertEqual(tr2['file'], '周杰伦 - 晴天 (Hi-Res).wav')
+        self.assertEqual(tr2['lyric_file'], '周杰伦 - 晴天 (Hi-Res).lrc')
+        self.assertEqual(tr2['playlist_ids'], [pid])
+        self.assertEqual(
+            sorted(p.name for p in self.mp3_root.iterdir()),
+            ['周杰伦 - 晴天 (Hi-Res).lrc', '周杰伦 - 晴天 (Hi-Res).wav'],
+        )
+        self.assertIn('故事的小黄花', (self.mp3_root / '周杰伦 - 晴天 (Hi-Res).lrc').read_text(encoding='utf-8'))
+
+        # 3. 同名同后缀安全覆盖替换：允许覆盖当前曲目自身文件
+        r_rep3 = self.client.post(
+            f'/api/v1/music/library/{tid}/replace',
+            files={'file': ('周杰伦 - 晴天 (Hi-Res).wav', b'HI_RES_WAV_BYTES_V2', 'audio/wav')},
+        )
+        self.assertEqual(r_rep3.status_code, 200)
+        self.assertEqual(self.client.get(f'/api/v1/music/library/{tid}/audio').content, b'HI_RES_WAV_BYTES_V2')
+
+        # 4. 冲突拦截、禁传 MV/非音频、空文件与不存在曲目
+        r_other = self.client.post(
+            '/api/v1/music/library/upload',
+            files=[('files', ('林俊杰 - 江南.mp3', b'OTHER_SONG_BYTES', 'audio/mpeg'))],
+        )
+        self.assertEqual(r_other.status_code, 201)
+        r_conflict = self.client.post(
+            f'/api/v1/music/library/{tid}/replace',
+            files={'file': ('林俊杰 - 江南.mp3', b'CONFLICT_BYTES', 'audio/mpeg')},
+        )
+        self.assertEqual(r_conflict.status_code, 409)
+        self.assertEqual((self.mp3_root / '林俊杰 - 江南.mp3').read_bytes(), b'OTHER_SONG_BYTES')
+
+        r_mv = self.client.post(
+            f'/api/v1/music/library/{tid}/replace',
+            files={'file': ('周杰伦 - 晴天.mp4', b'FAKE_MP4', 'video/mp4')},
+        )
+        self.assertEqual(r_mv.status_code, 415)
+
+        r_lrc = self.client.post(
+            f'/api/v1/music/library/{tid}/replace',
+            files={'file': ('周杰伦 - 晴天.lrc', b'[00:01.00]x', 'text/plain')},
+        )
+        self.assertEqual(r_lrc.status_code, 415)
+
+        r_empty = self.client.post(
+            f'/api/v1/music/library/{tid}/replace',
+            files={'file': ('周杰伦 - 晴天.flac', b'', 'audio/flac')},
+        )
+        self.assertEqual(r_empty.status_code, 422)
+
+        r_missing = self.client.post(
+            '/api/v1/music/library/not-exist-id/replace',
+            files={'file': ('test.flac', b'ABC', 'audio/flac')},
+        )
+        self.assertEqual(r_missing.status_code, 404)
+        self.assertFalse(list(self.state_root.rglob('*.part')))
+        self.assertFalse(list(self.state_root.rglob('*.bak')))
+
     def test_music_frontend_assets_comply_with_constraints(self):
         html = self.client.get('/music').text
         css = self.client.get('/music/static/style.css').text
         js = self.client.get('/music/static/app.js').text
         self.assertIn('声轨', html)
+        self.assertIn('replaceTrackAudioInput', html)
         self.assertNotIn('fonts.googleapis.com', html)
         self.assertNotIn('<video', html.lower())
         self.assertNotIn('<select', html.lower())
         self.assertNotIn('window.alert(', js)
         self.assertNotIn('window.confirm(', js)
         self.assertNotIn('alert(', js)
+        self.assertIn('上传替换音频', js)
+        self.assertIn('replaceTrackAudioOnServer', js)
         self.assertIn('audio/mpeg', str(music_sources.EXT_TO_MIME))
         self.assertIn('--bg:', css)
 

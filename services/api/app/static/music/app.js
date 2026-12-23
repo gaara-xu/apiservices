@@ -3,6 +3,7 @@
 /* 声轨音乐前端：纯音频流播放、50免登录源、110曲库模糊搜歌名/歌词、本机临时播放、歌单与纯歌词播放页 */
 const API = '/api/v1/music';
 const AUDIO_EXTS = new Set(['mp3', 'flac', 'wav', 'm4a', 'aac', 'ogg', 'opus', 'wma']);
+const VIDEO_EXTS = new Set(['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'm4v', 'ts', 'm3u8']);
 const PLAY_MODES = [
   { id: 'list_loop', label: '列表循环' },
   { id: 'sequence', label: '顺序播放' },
@@ -63,6 +64,7 @@ const state = {
   editingTrackPlaylistIds: new Set(),
   libraryFavOnly: false,
   editingLyricTrack: null,
+  replacingTrack: null,
 };
 
 /**
@@ -1948,6 +1950,99 @@ async function uploadFilesToServer(fileList, playlistId = null) {
 }
 
 /**
+ * 触发单首本地曲目的“上传替换音频”文件选择框（保持曲目 ID、歌单与收藏不变）。
+ */
+function triggerTrackAudioReplace(track) {
+  if (!track || !track.id) return;
+  const input = $('#replaceTrackAudioInput');
+  if (!input) return;
+  state.replacingTrack = track;
+  input.value = '';
+  input.click();
+}
+
+/**
+ * 上传本机单个高音质音频原地替换指定本地曲目，并在替换后刷新列表、队列与正在播放音源。
+ */
+async function replaceTrackAudioOnServer(track, file) {
+  if (!track || !track.id || !file) return;
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  if (VIDEO_EXTS.has(ext)) {
+    showToast('禁止上传视频或 MV 文件');
+    return;
+  }
+  if (!AUDIO_EXTS.has(ext)) {
+    showToast('请选择支持的纯音频文件（如 FLAC / WAV / MP3 / M4A 等）');
+    return;
+  }
+  const fd = new FormData();
+  fd.append('file', file, file.name);
+  showToast(`正在上传替换《${track.title}》的音频…`);
+  try {
+    const res = await apiFetch(`/library/${track.id}/replace`, { method: 'POST', body: fd });
+    const updated = res.track;
+    const oldExt = String(res.old_ext || track.ext || '').toUpperCase() || '音频';
+    const newExt = String(res.new_ext || updated?.ext || ext).toUpperCase();
+    const bitrateTip = updated?.bitrate_kbps ? `（${updated.bitrate_kbps} kbps）` : '';
+    showToast(`已替换《${updated?.title || track.title}》：${oldExt} → ${newExt}${bitrateTip}`);
+
+    if (updated) {
+      const freshAudioUrl = `${updated.audio_url}?v=${Date.now()}`;
+      state.queue.forEach((qTrack) => {
+        if (qTrack.kind === 'library' && qTrack.id === updated.id) {
+          qTrack.title = updated.title;
+          qTrack.artist = updated.artist || '未知艺人';
+          qTrack.album = updated.album || '';
+          qTrack.source = updated.source || 'upload';
+          qTrack.ext = updated.ext || '';
+          qTrack.lossless = !!updated.lossless;
+          qTrack.audioUrl = freshAudioUrl;
+          qTrack.raw = updated;
+        }
+      });
+
+      if (state.currentTrack?.kind === 'library' && state.currentTrack.id === updated.id) {
+        const curTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+        const wasPlaying = !audio.paused && !audio.ended;
+        state.currentTrack.title = updated.title;
+        state.currentTrack.artist = updated.artist || '未知艺人';
+        state.currentTrack.album = updated.album || '';
+        state.currentTrack.source = updated.source || 'upload';
+        state.currentTrack.ext = updated.ext || '';
+        state.currentTrack.lossless = !!updated.lossless;
+        state.currentTrack.audioUrl = freshAudioUrl;
+        state.currentTrack.raw = updated;
+
+        const badges = [];
+        if (state.currentTrack.album) badges.push(`<span class="tag">${esc(state.currentTrack.album)}</span>`);
+        if (state.currentTrack.ext) {
+          badges.push(`<span class="tag ${state.currentTrack.lossless ? 'lossless' : ''}">${esc(state.currentTrack.ext.toUpperCase())}</span>`);
+        }
+        if (state.currentTrack.source) badges.push(`<span class="tag">${esc(state.currentTrack.source)}</span>`);
+        $('#stageMeta').innerHTML = badges.join('');
+
+        state.pendingSeekSec = curTime > 0 ? curTime : null;
+        audio.src = freshAudioUrl;
+        audio.load();
+        if (wasPlaying) {
+          audio.play().catch(() => {});
+        }
+        loadLyricsForTrack(state.currentTrack);
+      }
+      renderQueueDrawer();
+    }
+
+    await refreshLibrary(state.view === 'library' ? $('#searchInput').value : '');
+    await loadPlaylists();
+    if (state.view === 'playlist' && state.activePlaylistId) {
+      await loadPlaylistTracks(state.activePlaylistId, $('#searchInput').value);
+    }
+  } catch (err) {
+    showToast('替换音频失败：' + err.message);
+  }
+}
+
+/**
  * 一键免登录在线为本地歌曲补全 .lrc 歌词并更新模糊索引。
  */
 async function fetchLyricForLocalTrack(track) {
@@ -3016,6 +3111,13 @@ function initEvents() {
   $('#uploadFolderTriggerBtn').onclick = () => $('#uploadFolderInput').click();
   $('#uploadFilesInput').onchange = (e) => { uploadFilesToServer(e.target.files); e.target.value = ''; };
   $('#uploadFolderInput').onchange = (e) => { uploadFilesToServer(e.target.files); e.target.value = ''; };
+  $('#replaceTrackAudioInput').onchange = (e) => {
+    const file = e.target.files?.[0];
+    const targetTrack = state.replacingTrack;
+    state.replacingTrack = null;
+    e.target.value = '';
+    if (file && targetTrack) replaceTrackAudioOnServer(targetTrack, file);
+  };
   $('#scanLibraryBtn').onclick = scanLibrary;
   $('#favOnlyBtn').onclick = () => {
     state.libraryFavOnly = !state.libraryFavOnly;

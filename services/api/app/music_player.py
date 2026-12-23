@@ -2514,6 +2514,132 @@ async def upload_music_files(
     }
 
 
+@router.post('/api/v1/music/library/{track_id}/replace')
+async def replace_local_track_audio(
+    track_id: str,
+    file: UploadFile = File(...),
+):
+    """上传单个高音质纯音频原地替换指定曲目：保留原曲目 ID、歌单归属、收藏、播放统计与备注，入库成功后删除旧音频并同步关联歌词。"""
+    try:
+        leaf = validate_flat_filename(file.filename or '')
+        new_ext = Path(leaf).suffix.lstrip('.').lower()
+        if new_ext in VIDEO_EXTS:
+            raise HTTPException(415, '禁止上传视频或 MV 文件')
+        if not is_allowed_audio_ext(new_ext):
+            raise HTTPException(415, f'不支持的音频格式 .{new_ext}')
+
+        with connect() as conn, conn.cursor() as cur:
+            probe = _get_track_or_404(cur, track_id)
+        old_title = str(probe.get('title') or '').strip()
+        old_artist = str(probe.get('artist') or '').strip()
+
+        part_dir = tmp_dir()
+        part_dir.mkdir(parents=True, exist_ok=True)
+        part_path = part_dir / f'replace-{uuid.uuid4().hex[:12]}.part'
+        try:
+            with part_path.open('wb') as fp:
+                while chunk := await file.read(262144):
+                    fp.write(chunk)
+            if part_path.stat().st_size == 0:
+                raise HTTPException(422, '文件内容为空')
+        except Exception:
+            part_path.unlink(missing_ok=True)
+            raise
+    finally:
+        await file.close()
+
+    backup_path: Path | None = None
+    try:
+        root = mp3_dir()
+        root.mkdir(parents=True, exist_ok=True)
+        root_resolved = root.resolve()
+        with _get_download_song_lock(old_title, old_artist):
+            with connect() as conn, conn.cursor() as cur:
+                current = _get_track_or_404(cur, track_id)
+                old_rel = str(current['rel_path'])
+                old_ext = str(current.get('ext') or Path(old_rel).suffix.lstrip('.')).lower()
+                old_path = resolve_mp3_path(old_rel)
+                new_rel = leaf
+                new_path = resolve_mp3_path(new_rel)
+                same_path = (new_path == old_path)
+
+                # 校验目标文件名未被曲库中其他曲目或孤儿同名文件占用，防止误覆盖他曲
+                cur.execute(
+                    'SELECT id, source, title, artist, album, lyric_source FROM music_tracks WHERE rel_path_hash=%s',
+                    (_hash_rel_path(new_rel),),
+                )
+                owner = cur.fetchone()
+                if owner and owner['id'] != track_id:
+                    raise HTTPException(409, f'文件名 {new_rel} 已被曲库中其他曲目占用，请修改文件名后重试')
+                if not same_path and new_path.exists():
+                    raise HTTPException(409, f'目录中已存在同名文件 {new_rel}，请确认后再替换')
+
+                old_lrc_rel = str(current.get('lyric_rel_path') or '').strip()
+                old_lrc_path = resolve_mp3_path(old_lrc_rel) if old_lrc_rel else old_path.with_suffix('.lrc')
+                new_lrc_path = new_path.with_suffix('.lrc')
+                copied_lrc = False
+
+                try:
+                    if same_path and old_path.is_file():
+                        backup_path = tmp_dir() / f'replace-bak-{uuid.uuid4().hex[:12]}.bak'
+                        shutil.copy2(old_path, backup_path)
+                    _move_part_to_target(part_path, new_path)
+                    if old_lrc_path != new_lrc_path and old_lrc_path.is_file() and not new_lrc_path.exists():
+                        shutil.copy2(old_lrc_path, new_lrc_path)
+                        copied_lrc = True
+
+                    updated = upsert_track_from_file(
+                        cur,
+                        new_path,
+                        new_rel,
+                        source='upload',
+                        preserve_user_meta=True,
+                        replace_track_id=track_id,
+                    )
+                    _attach_playlists_to_rows(cur, [updated])
+                    conn.commit()
+                except Exception:
+                    if copied_lrc:
+                        new_lrc_path.unlink(missing_ok=True)
+                    if same_path:
+                        if backup_path is not None and backup_path.is_file():
+                            _move_part_to_target(backup_path, old_path)
+                    else:
+                        new_path.unlink(missing_ok=True)
+                    raise
+
+                # 数据库提交成功后再安全清理旧音频及不再被其他曲目引用的旧歌词文件
+                deleted_old_file = False
+                if not same_path and old_path.is_file():
+                    old_path.unlink(missing_ok=True)
+                    deleted_old_file = not old_path.exists()
+                elif same_path:
+                    deleted_old_file = True
+
+                if copied_lrc and old_lrc_path.is_file():
+                    old_lrc_rel_norm = old_lrc_path.resolve().relative_to(root_resolved).as_posix()
+                    cur.execute(
+                        'SELECT id FROM music_tracks WHERE lyric_rel_path=%s AND id!=%s',
+                        (old_lrc_rel_norm, track_id),
+                    )
+                    if not cur.fetchone():
+                        old_lrc_path.unlink(missing_ok=True)
+
+        delete_preview_cache(song_name=updated.get('title') or '', singers=updated.get('artist') or '')
+        return {
+            'track': _serialize_track_row(updated),
+            'old_file': old_rel,
+            'new_file': new_rel,
+            'old_ext': old_ext,
+            'new_ext': new_ext,
+            'deleted_old_file': deleted_old_file,
+        }
+    finally:
+        part_path.unlink(missing_ok=True)
+        if backup_path is not None:
+            backup_path.unlink(missing_ok=True)
+
+
 def _get_track_or_404(cur, track_id: str) -> dict[str, Any]:
     """按 track_id 读取曲目记录，不存在抛出 HTTP 404。"""
     cur.execute('SELECT * FROM music_tracks WHERE id=%s', (track_id,))
@@ -2608,7 +2734,7 @@ def serve_local_audio(track_id: str, download: int = Query(0, ge=0, le=1)):
     if not is_allowed_audio_ext(ext):
         raise HTTPException(415, '禁止访问非纯音频文件')
     media = EXT_TO_MIME.get(ext, 'application/octet-stream')
-    headers: dict[str, str] = {'Accept-Ranges': 'bytes'}
+    headers: dict[str, str] = {'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache'}
     if download == 1:
         encoded = quote(path.name)
         headers['Content-Disposition'] = f"attachment; filename*=UTF-8''{encoded}"

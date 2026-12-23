@@ -863,12 +863,93 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertFalse(list(self.state_root.rglob('*.part')))
         self.assertFalse(list(self.state_root.rglob('*.bak')))
 
+    def test_lrc_offset_parsing_cleaning_and_duration_matching(self):
+        """验证 LRC [offset] 偏移解析、杂项元标签清理、时长覆盖校验与候选版本/时长打分。"""
+        raw = '\ufeff[id:$00000000]\n[hash:abc]\n[offset:+2000]\n[00:10.00]第一句&apos;测试\n[00:25.50]第二句\n'
+        cleaned = music_fuzzy.clean_lrc_text(raw)
+        self.assertNotIn('[id:$00000000]', cleaned)
+        self.assertNotIn('[hash:abc]', cleaned)
+        self.assertIn("第一句'测试", cleaned)
+        lines = music_fuzzy.parse_lrc_lines(cleaned)
+        self.assertEqual(lines[0], [8.0, "第一句'测试"])
+        self.assertEqual(lines[1], [23.5, '第二句'])
+
+        # 负 offset 延后
+        lines_delay = music_fuzzy.parse_lrc_lines('[offset:-1500]\n[00:10.00]延后测试\n')
+        self.assertEqual(lines_delay[0], [11.5, '延后测试'])
+
+        # 短版残缺歌词应被时长校验识别拒绝，原版完整歌词应通过
+        short_lrc = '\n'.join(f'[0{i // 60}:{i % 60:02d}.00]短版第{i}句' for i in range(25, 160, 20))
+        full_lrc = '\n'.join(f'[0{i // 60}:{i % 60:02d}.00]原版第{i}句' for i in range(40, 265, 25))
+        self.assertFalse(music_fuzzy.lrc_matches_duration(short_lrc, 285.46))
+        self.assertTrue(music_fuzzy.lrc_matches_duration(full_lrc, 285.46))
+
+        # 候选打分：原版时长与原唱必须显著高于 Remix/翻唱短版
+        s_orig = music_fuzzy._score_lyric_candidate('清明上河图', '李玉刚', 278.17, '清明上河图', '李玉刚', 274.0)
+        s_remix = music_fuzzy._score_lyric_candidate('清明上河图', '李玉刚', 278.17, '清明上河图 (Remix版)', '李玉刚,吴赫伦', 226.45)
+        s_cover = music_fuzzy._score_lyric_candidate('情罪', '陈瑞', 285.46, '情罪 (Cover 陈瑞)', '为爱奉行', 198.9)
+        self.assertGreater(s_orig, s_remix + 60)
+        self.assertLess(s_cover, 0)
+
+    def test_online_fetch_lyric_prefers_duration_and_artist_matched_source(self):
+        """多源抓词应按音频精确时长与歌手自动跳过网易云 Remix 短版，命中 QQ/酷狗原版歌词并支持接口重抓覆盖。"""
+        import asyncio
+
+        qq_cands = [{
+            'provider': 'qq', 'songmid': 'qq_orig', 'title': '清明上河图', 'artist': '李玉刚', 'duration': 274.0,
+            'score': music_fuzzy._score_lyric_candidate('清明上河图', '李玉刚', 278.17, '清明上河图', '李玉刚', 274.0),
+        }]
+        kugou_cands = [{
+            'provider': 'kugou', 'hash': 'kg_dj', 'title': '清明上河图 (DJ版)', 'artist': 'DJ阿喵', 'duration': 155.0,
+            'score': music_fuzzy._score_lyric_candidate('清明上河图', '李玉刚', 278.17, '清明上河图 (DJ版)', 'DJ阿喵', 155.0),
+        }]
+        netease_cands = [{
+            'provider': 'netease', 'song_id': 'ne_remix', 'title': '清明上河图 (Remix版)', 'artist': '李玉刚,吴赫伦', 'duration': 226.45,
+            'score': music_fuzzy._score_lyric_candidate('清明上河图', '李玉刚', 278.17, '清明上河图 (Remix版)', '李玉刚,吴赫伦', 226.45),
+        }]
+        orig_lrc = '\n'.join(f'[0{i // 60}:{i % 60:02d}.00]原版歌词第{i}句' for i in range(25, 240, 25))
+        remix_lrc = '\n'.join(f'[0{i // 60}:{i % 60:02d}.00]改编歌词第{i}句' for i in range(2, 170, 20))
+
+        async def fake_fetch_cand(cand, req_dur):
+            return orig_lrc if cand['provider'] == 'qq' else remix_lrc
+
+        with mock.patch.object(music_fuzzy, '_search_qq_lyric_candidates', new=mock.AsyncMock(return_value=qq_cands)), \
+             mock.patch.object(music_fuzzy, '_search_kugou_lyric_candidates', new=mock.AsyncMock(return_value=kugou_cands)), \
+             mock.patch.object(music_fuzzy, '_search_netease_lyric_candidates', new=mock.AsyncMock(return_value=netease_cands)), \
+             mock.patch.object(music_fuzzy, '_fetch_candidate_lrc', side_effect=fake_fetch_cand):
+            lrc, provider = asyncio.run(music_fuzzy.online_fetch_lyric('清明上河图', '李玉刚', duration_sec=278.17))
+        self.assertEqual(provider, 'qq')
+        self.assertIn('原版歌词', lrc)
+
+        # 验证 /fetch-lyric 接口会把本地音频 duration_sec 透传给 online_fetch_lyric 并覆盖旧错版 .lrc
+        audio_path = self.mp3_root / '李玉刚-清明上河图.flac'
+        lrc_path = self.mp3_root / '李玉刚-清明上河图.lrc'
+        audio_path.write_bytes(b'FAKE_FLAC')
+        lrc_path.write_text(remix_lrc, encoding='utf-8')
+        music_player.scan_mp3_library()
+        row = next(iter(self.fake_db.tracks.values()))
+        row['duration_sec'] = 278.17
+        captured_kwargs = {}
+
+        async def fake_online_fetch(title, artist='', proxy_url=None, duration_sec=None):
+            captured_kwargs.update(title=title, artist=artist, duration_sec=duration_sec)
+            return orig_lrc, 'qq'
+
+        with mock.patch.object(music_player, 'online_fetch_lyric', side_effect=fake_online_fetch):
+            resp = self.client.post(f"/api/v1/music/library/{row['id']}/fetch-lyric")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['provider'], 'qq')
+        self.assertAlmostEqual(captured_kwargs['duration_sec'], 278.17, places=2)
+        self.assertIn('原版歌词', lrc_path.read_text(encoding='utf-8'))
+
     def test_music_frontend_assets_comply_with_constraints(self):
         html = self.client.get('/music').text
         css = self.client.get('/music/static/style.css').text
         js = self.client.get('/music/static/app.js').text
         self.assertIn('声轨', html)
         self.assertIn('replaceTrackAudioInput', html)
+        self.assertIn('lyricSyncBar', html)
+        self.assertIn('lyricOffsetSaveBtn', html)
         self.assertNotIn('fonts.googleapis.com', html)
         self.assertNotIn('<video', html.lower())
         self.assertNotIn('<select', html.lower())
@@ -877,8 +958,12 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertNotIn('alert(', js)
         self.assertIn('上传替换音频', js)
         self.assertIn('replaceTrackAudioOnServer', js)
+        self.assertIn('shiftLrcTimestamps', js)
+        self.assertIn('adjustLyricOffset', js)
+        self.assertIn('重新匹配歌词', js)
         self.assertIn('audio/mpeg', str(music_sources.EXT_TO_MIME))
         self.assertIn('--bg:', css)
+        self.assertIn('.stage-lyrics{\n  position:relative;', css)
 
 
 if __name__ == '__main__':

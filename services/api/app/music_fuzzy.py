@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from difflib import SequenceMatcher
+import html
 import json
 import os
 import re
@@ -17,7 +19,18 @@ except Exception:  # pragma: no cover - 缺少可选拼音库时优雅降级
     lazy_pinyin = None
 
 _TIME_TAG_RE = re.compile(r'\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]')
-_META_TAG_RE = re.compile(r'^\[(ti|ar|al|by|offset|re|ve):.*\]$', re.IGNORECASE)
+_OFFSET_TAG_RE = re.compile(r'^\[offset:\s*([+-]?\d+)\s*\]$', re.IGNORECASE)
+_META_TAG_RE = re.compile(
+    r'^\[(ti|ar|al|by|offset|re|ve|ver|id|hash|total|sign|qq|language|kana):.*\]$',
+    re.IGNORECASE,
+)
+_NOISE_META_RE = re.compile(r'^\[(id|hash|total|sign|qq|language|kana):.*\]$', re.IGNORECASE)
+_BRACKET_PART_RE = re.compile(r'[\(\[（【《].*?[\)\]）】》]')
+_VERSION_KEYWORDS = (
+    'dj', 'remix', 'live', '现场', 'cover', '翻唱', '伴奏', '纯音乐', 'inst', 'instrumental',
+    '慢四', '中四', '舞曲', '变速', '加速', '降调', '0.8x', '0.9x', '1.1x', '1.2x',
+    '电吹管', '铃声', '对唱', '英文版', '英语版', '吉他版', '钢琴版', '戏腔版',
+)
 _CLEAN_RE = re.compile(r'[\s\-_~`!@#$%^&*()+=[\]{}|\\;:\'",.<>/?，。！？、；：“”‘’（）【】《》·…—]+')
 _HTML_TAG_RE = re.compile(r'<[^>]+>')
 _DEFAULT_UA = (
@@ -48,16 +61,43 @@ def to_pinyin_pair(text: str | None) -> tuple[str, str]:
         return '', ''
 
 
-def parse_lrc_lines(lrc_text: str | None) -> list[list[Any]]:
-    """解析 LRC 歌词为按时间排序的 [秒数或None, 歌词原文] 列表，兼容无时间轴纯文本。"""
+def clean_lrc_text(lrc_text: str | None) -> str:
+    """清理 LRC 歌词中的 BOM、HTML 实体及播放器私有杂项元标签，保留时间轴与标准 offset。"""
     if not lrc_text:
-        return []
-    text = str(lrc_text).replace('\r\n', '\n').replace('\r', '\n')
-    timed: list[tuple[float, str]] = []
-    plain: list[str] = []
+        return ''
+    text = html.unescape(str(lrc_text)).replace('\r\n', '\n').replace('\r', '\n')
+    cleaned_lines: list[str] = []
     for raw_line in text.split('\n'):
         line = raw_line.strip('\ufeff\u200b\u200c\u200d\u2060\u00a0 \t')
-        if not line or _META_TAG_RE.match(line):
+        if not line:
+            continue
+        if _NOISE_META_RE.match(line):
+            continue
+        cleaned_lines.append(line)
+    return '\n'.join(cleaned_lines).strip()
+
+
+def parse_lrc_lines(lrc_text: str | None) -> list[list[Any]]:
+    """解析 LRC 歌词为按时间排序的 [秒数或None, 歌词原文] 列表，应用标准 [offset:±ms] 偏移并兼容纯文本。"""
+    if not lrc_text:
+        return []
+    text = html.unescape(str(lrc_text)).replace('\r\n', '\n').replace('\r', '\n')
+    offset_sec = 0.0
+    timed: list[tuple[float, int, str]] = []
+    plain: list[str] = []
+    seq = 0
+    for raw_line in text.split('\n'):
+        line = raw_line.strip('\ufeff\u200b\u200c\u200d\u2060\u00a0 \t')
+        if not line:
+            continue
+        off_match = _OFFSET_TAG_RE.match(line)
+        if off_match:
+            try:
+                offset_sec = int(off_match.group(1)) / 1000.0
+            except ValueError:
+                offset_sec = 0.0
+            continue
+        if _META_TAG_RE.match(line):
             continue
         matches = list(_TIME_TAG_RE.finditer(line))
         content = _TIME_TAG_RE.sub('', line).strip()
@@ -70,14 +110,33 @@ def parse_lrc_lines(lrc_text: str | None) -> list[list[Any]]:
                 ss = int(m.group(3) or 0)
                 frac = m.group(4) or ''
                 frac_sec = int(frac) / (10 ** len(frac)) if frac else 0.0
-                sec = round(hh * 3600 + mm * 60 + ss + frac_sec, 2)
-                timed.append((sec, content))
+                sec = hh * 3600 + mm * 60 + ss + frac_sec
+                timed.append((sec, seq, content))
+                seq += 1
         else:
             plain.append(content)
     if timed:
-        timed.sort(key=lambda item: item[0])
-        return [[sec, content] for sec, content in timed]
+        # 按标准 LRC 规范应用 offset（正值提前、负值延后），保持同时间点原顺序稳定
+        adjusted = [(round(max(0.0, sec - offset_sec), 2), idx, content) for sec, idx, content in timed]
+        adjusted.sort(key=lambda item: (item[0], item[1]))
+        return [[sec, content] for sec, _, content in adjusted]
     return [[None, content] for content in plain]
+
+
+def lrc_matches_duration(lrc_text: str | None, duration_sec: float | None) -> bool:
+    """校验一份带时间轴的 LRC 歌词是否与目标音频时长基本匹配，识别明显的短版或残缺错配歌词。"""
+    lines = parse_lrc_lines(lrc_text)
+    timed = [item[0] for item in lines if item[0] is not None]
+    if len(timed) < 5:
+        return False
+    if not duration_sec or duration_sec <= 60:
+        return True
+    last_ts = timed[-1]
+    if last_ts > duration_sec + 22:
+        return False
+    if last_ts < duration_sec * 0.62:
+        return False
+    return True
 
 
 def build_track_index_fields(title: str, artist: str, lrc_text: str | None) -> dict[str, str]:
@@ -501,69 +560,443 @@ async def online_lyric_lookup(query: str, proxy_url: str | None = None, limit: i
     return merged[:limit]
 
 
-async def online_fetch_lyric(title: str, artist: str = '', proxy_url: str | None = None) -> tuple[str, str]:
-    """根据歌名与歌手免登录在线补抓 LRC 歌词，返回 (lrc文本, 来源标识)。"""
+def _strip_brackets_title(text: str) -> str:
+    """移除歌名中括号附注的版本说明，便于比较核心歌名。"""
+    core = _BRACKET_PART_RE.sub('', str(text or '')).strip()
+    return core or str(text or '').strip()
+
+
+def _extract_version_flags(text: str) -> set[str]:
+    """提取曲名或备注中的常见版本特征词（DJ/Remix/Live/翻唱/伴奏等）。"""
+    low = str(text or '').lower()
+    return {kw for kw in _VERSION_KEYWORDS if kw in low}
+
+
+def _score_lyric_candidate(
+    req_title: str,
+    req_artist: str,
+    req_duration: float | None,
+    cand_title: str,
+    cand_artist: str,
+    cand_duration: float | None,
+) -> float:
+    """按核心歌名、歌手一致度、版本特征及音频时长接近度综合评估歌词候选匹配分。"""
+    score = 0.0
+    n_req_title = normalize_text(req_title)
+    n_req_core = normalize_text(_strip_brackets_title(req_title))
+    n_cand_title = normalize_text(cand_title)
+    n_cand_core = normalize_text(_strip_brackets_title(cand_title))
+
+    if not n_cand_title:
+        return -100.0
+    if n_req_title == n_cand_title or (n_req_core and n_req_core == n_cand_core):
+        score += 45.0
+    elif n_req_core and (n_req_core in n_cand_title or n_cand_core in n_req_title):
+        score += 26.0
+    else:
+        ratio = SequenceMatcher(None, n_req_core or n_req_title, n_cand_core or n_cand_title).ratio()
+        if ratio < 0.55:
+            return -80.0
+        score += ratio * 24.0
+
+    # 歌手匹配校验：避免网易云/翻唱作者顶替原唱
+    n_req_artist = normalize_text(req_artist)
+    n_cand_artist = normalize_text(cand_artist)
+    if n_req_artist and n_req_artist != normalize_text('未知艺人'):
+        if n_req_artist == n_cand_artist or n_req_artist in n_cand_artist or n_cand_artist in n_req_artist:
+            score += 28.0
+        else:
+            art_tokens = [normalize_text(x) for x in re.split(r'[,，、/&;；\s]+', req_artist) if normalize_text(x)]
+            if art_tokens and any(tok in n_cand_artist for tok in art_tokens):
+                score += 18.0
+            else:
+                score -= 22.0
+
+    # 版本特征一致性：原版曲目强抑制 DJ/Remix/Cover/Live/电吹管等衍生版
+    req_flags = _extract_version_flags(req_title)
+    cand_flags = _extract_version_flags(cand_title)
+    extra_flags = cand_flags - req_flags
+    missing_flags = req_flags - cand_flags
+    if extra_flags:
+        score -= 35.0 if ('dj' in extra_flags or 'remix' in extra_flags or 'cover' in extra_flags or '翻唱' in extra_flags or '纯音乐' in extra_flags or '伴奏' in extra_flags) else 18.0
+    if req_flags and not missing_flags:
+        score += 14.0
+    elif missing_flags:
+        score -= 14.0
+
+    # 音频时长精确比对：确保歌词时间轴与本地音频版本一致
+    if req_duration and req_duration > 0 and cand_duration and cand_duration > 0:
+        diff = abs(float(cand_duration) - float(req_duration))
+        if diff <= 2.0:
+            score += 42.0
+        elif diff <= 5.0:
+            score += 32.0
+        elif diff <= 10.0:
+            score += 18.0
+        elif diff <= 20.0:
+            score += 2.0
+        elif diff <= 35.0:
+            score -= 25.0
+        else:
+            score -= 65.0
+    return score
+
+
+def _score_lrc_payload(lrc_text: str, req_duration: float | None) -> tuple[bool, float]:
+    """校验实际 LRC 歌词质量并返回 (是否可用, 内容质量加分)。"""
+    lines = parse_lrc_lines(lrc_text)
+    if not lines:
+        return False, -100.0
+    timed = [item for item in lines if item[0] is not None]
+    if timed:
+        joined = ' '.join(str(item[1]) for item in timed[:6])
+        if len(timed) <= 3 and any(kw in joined for kw in ('纯音乐', '请欣赏', '无歌词', '没有填词')):
+            return False, -80.0
+        bonus = 20.0 + min(len(timed), 60) * 0.2
+        if req_duration and req_duration > 60:
+            last_ts = float(timed[-1][0])
+            if last_ts > req_duration + 25:
+                bonus -= 45.0
+            elif last_ts < req_duration * 0.50:
+                bonus -= 45.0
+            elif last_ts < req_duration * 0.68:
+                bonus -= 18.0
+            else:
+                bonus += 12.0
+        return True, bonus
+    # 仅有纯文本无时间轴时分数显著低于带时间轴的同步歌词
+    if len(lines) < 3:
+        return False, -60.0
+    return True, -30.0
+
+
+async def _search_qq_lyric_candidates(
+    title: str,
+    artist: str,
+    duration_sec: float | None,
+) -> list[dict[str, Any]]:
+    """通过 QQ 音乐国内直连免登录搜索候选歌曲（自带精准秒级时长）。"""
+    q = f'{title} {artist}'.strip()
+    url = 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp'
+    params = {'w': q, 'format': 'json', 'n': '8', 'p': '1', 'cr': '1'}
+    headers = {'User-Agent': _DEFAULT_UA, 'Referer': 'https://y.qq.com/'}
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=6.0) as client:
+            resp = await client.get(url, params=params, headers=headers)
+            if resp.status_code != 200:
+                return []
+            items = (((resp.json() or {}).get('data') or {}).get('song') or {}).get('list') or []
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in items:
+        mid = str(item.get('songmid') or '').strip()
+        name = str(item.get('songname') or '').strip()
+        if not mid or not name:
+            continue
+        singers = ', '.join(str(s.get('name') or '').strip() for s in (item.get('singer') or []) if s.get('name'))
+        cand_dur = float(item.get('interval') or 0) or None
+        score = _score_lyric_candidate(title, artist, duration_sec, name, singers, cand_dur)
+        out.append({
+            'provider': 'qq',
+            'songmid': mid,
+            'title': name,
+            'artist': singers,
+            'duration': cand_dur,
+            'score': score,
+        })
+    return out
+
+
+async def _fetch_qq_lyric_by_mid(songmid: str) -> str:
+    """按 QQ 音乐 songmid 拉取标准 LRC 同步歌词（国内直连免登录）。"""
+    url = 'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg'
+    headers = {'User-Agent': _DEFAULT_UA, 'Referer': 'https://y.qq.com/'}
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=6.0) as client:
+            resp = await client.get(url, params={'songmid': songmid, 'format': 'json', 'nobase64': '1'}, headers=headers)
+            if resp.status_code != 200:
+                return ''
+            raw = str((resp.json() or {}).get('lyric') or '')
+            return clean_lrc_text(raw)
+    except Exception:
+        return ''
+
+
+async def _search_kugou_lyric_candidates(
+    title: str,
+    artist: str,
+    duration_sec: float | None,
+) -> list[dict[str, Any]]:
+    """通过酷狗国内直连免登录搜索候选歌曲（自带精准秒级时长与 hash）。"""
+    q = f'{title} {artist}'.strip()
+    url = 'http://mobilecdn.kugou.com/api/v3/search/song'
+    params = {'format': 'json', 'keyword': q, 'page': '1', 'pagesize': '8'}
+    headers = {'User-Agent': _DEFAULT_UA}
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=6.0) as client:
+            resp = await client.get(url, params=params, headers=headers)
+            if resp.status_code != 200:
+                return []
+            items = ((resp.json() or {}).get('data') or {}).get('info') or []
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in items:
+        song_hash = str(item.get('hash') or '').strip()
+        name = str(item.get('songname') or '').strip()
+        if not song_hash or not name:
+            continue
+        singers = str(item.get('singername') or '').strip()
+        cand_dur = float(item.get('duration') or 0) or None
+        score = _score_lyric_candidate(title, artist, duration_sec, name, singers, cand_dur)
+        out.append({
+            'provider': 'kugou',
+            'hash': song_hash,
+            'title': name,
+            'artist': singers,
+            'duration': cand_dur,
+            'score': score,
+        })
+    return out
+
+
+async def _fetch_kugou_lyric(title: str, artist: str, song_hash: str, duration_sec: float | None) -> str:
+    """按酷狗歌曲 hash 与毫秒时长下载最匹配的 LRC 同步歌词（国内直连免登录）。"""
+    headers = {'User-Agent': _DEFAULT_UA}
+    dur_ms = int(round((duration_sec or 0) * 1000))
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=6.0) as client:
+            sr = await client.get(
+                'http://krcs.kugou.com/search',
+                params={
+                    'ver': '1',
+                    'man': 'yes',
+                    'client': 'mobi',
+                    'keyword': f'{artist} - {title}'.strip(' -'),
+                    'duration': str(dur_ms),
+                    'hash': song_hash,
+                },
+                headers=headers,
+            )
+            if sr.status_code != 200:
+                return ''
+            cands = (sr.json() or {}).get('candidates') or []
+            if not cands:
+                return ''
+            # 在酷狗候选词中优先挑选时长最贴近本地音频的一条
+            if duration_sec and duration_sec > 0:
+                cands.sort(key=lambda c: abs((float(c.get('duration') or 0) / 1000.0) - duration_sec))
+            chosen = cands[0]
+            dr = await client.get(
+                'http://lyrics.kugou.com/download',
+                params={
+                    'ver': '1',
+                    'client': 'pc',
+                    'id': str(chosen.get('id') or ''),
+                    'accesskey': str(chosen.get('accesskey') or ''),
+                    'fmt': 'lrc',
+                    'charset': 'utf8',
+                },
+                headers=headers,
+            )
+            if dr.status_code != 200:
+                return ''
+            encoded = str((dr.json() or {}).get('content') or '')
+            if not encoded:
+                return ''
+            raw = base64.b64decode(encoded).decode('utf-8', errors='replace')
+            return clean_lrc_text(raw)
+    except Exception:
+        return ''
+
+
+async def _search_netease_lyric_candidates(
+    title: str,
+    artist: str,
+    duration_sec: float | None,
+) -> list[dict[str, Any]]:
+    """通过网易云国内直连免登录搜索候选歌曲，提取精确毫秒时长参与统一打分。"""
+    q = f'{title} {artist}'.strip()
+    headers = {'User-Agent': _DEFAULT_UA, 'Referer': 'https://music.163.com/'}
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=6.0) as client:
+            sr = await client.post(
+                'https://music.163.com/api/search/get',
+                data={'s': q, 'type': '1', 'limit': '8', 'offset': '0'},
+                headers=headers,
+            )
+            if sr.status_code != 200:
+                return []
+            songs = ((sr.json() or {}).get('result') or {}).get('songs') or []
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for song in songs:
+        sid = song.get('id')
+        name = str(song.get('name') or '').strip()
+        if not sid or not name:
+            continue
+        singers = ', '.join(str(a.get('name') or '').strip() for a in (song.get('artists') or []) if a.get('name'))
+        cand_dur = round(float(song.get('duration') or 0) / 1000.0, 2) or None
+        score = _score_lyric_candidate(title, artist, duration_sec, name, singers, cand_dur)
+        out.append({
+            'provider': 'netease',
+            'song_id': str(sid),
+            'title': name,
+            'artist': singers,
+            'duration': cand_dur,
+            'score': score,
+        })
+    return out
+
+
+async def _fetch_netease_lyric_by_id(song_id: str) -> str:
+    """按网易云 song_id 读取 LRC 同步歌词（国内直连免登录）。"""
+    headers = {'User-Agent': _DEFAULT_UA, 'Referer': 'https://music.163.com/'}
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=6.0) as client:
+            lr = await client.get(
+                'https://music.163.com/api/song/lyric',
+                params={'id': song_id, 'lv': '1', 'kv': '1', 'tv': '-1'},
+                headers=headers,
+            )
+            if lr.status_code != 200:
+                return ''
+            raw = str(((lr.json() or {}).get('lrc') or {}).get('lyric') or '')
+            return clean_lrc_text(raw)
+    except Exception:
+        return ''
+
+
+async def _fetch_candidate_lrc(cand: dict[str, Any], req_duration: float | None) -> str:
+    """根据候选所属平台拉取对应 LRC 歌词文本。"""
+    prov = cand.get('provider')
+    if prov == 'qq':
+        return await _fetch_qq_lyric_by_mid(str(cand.get('songmid') or ''))
+    if prov == 'kugou':
+        return await _fetch_kugou_lyric(
+            str(cand.get('title') or ''),
+            str(cand.get('artist') or ''),
+            str(cand.get('hash') or ''),
+            req_duration or cand.get('duration'),
+        )
+    if prov == 'netease':
+        return await _fetch_netease_lyric_by_id(str(cand.get('song_id') or ''))
+    return ''
+
+
+async def online_fetch_lyric(
+    title: str,
+    artist: str = '',
+    proxy_url: str | None = None,
+    duration_sec: float | None = None,
+) -> tuple[str, str]:
+    """综合 QQ、酷狗、网易云（国内直连）与 LRCLIB（海外代理）按歌名、歌手、版本与音频时长精准补抓 LRC 歌词。"""
     clean_title = (title or '').strip()
     clean_artist = (artist or '').strip()
+    if clean_artist == '未知艺人':
+        clean_artist = ''
     if not clean_title:
         return '', ''
     proxy = proxy_url or os.getenv('MUSIC_OVERSEAS_PROXY', 'http://127.0.0.1:1087').strip() or None
+    req_dur = float(duration_sec) if duration_sec and float(duration_sec) > 0 else None
 
-    # 1. 优先查国内网易云免登录搜歌 + 歌词接口（中文歌命中率最高、直连最快）
-    try:
-        search_q = f'{clean_title} {clean_artist}'.strip()
-        headers = {'User-Agent': _DEFAULT_UA, 'Referer': 'https://music.163.com/'}
-        async with httpx.AsyncClient(trust_env=False, timeout=8.0) as client:
-            sr = await client.post(
-                'https://music.163.com/api/search/get',
-                data={'s': search_q, 'type': '1', 'limit': '5', 'offset': '0'},
-                headers=headers,
-            )
-            if sr.status_code == 200:
-                songs = ((sr.json() or {}).get('result') or {}).get('songs') or []
-                for song in songs[:3]:
-                    sid = song.get('id')
-                    if not sid:
-                        continue
-                    lr = await client.get(
-                        'https://music.163.com/api/song/lyric',
-                        params={'id': str(sid), 'lv': '1', 'kv': '1', 'tv': '-1'},
-                        headers=headers,
-                    )
-                    if lr.status_code != 200:
-                        continue
-                    lrc = str(((lr.json() or {}).get('lrc') or {}).get('lyric') or '').strip()
-                    if lrc and parse_lrc_lines(lrc):
-                        return lrc, 'netease'
-    except Exception:
-        pass
+    # 1. 并发检索国内三大免登录源并按歌名/歌手/版本/音频时长统一评分排序
+    groups = await asyncio.gather(
+        _search_qq_lyric_candidates(clean_title, clean_artist, req_dur),
+        _search_kugou_lyric_candidates(clean_title, clean_artist, req_dur),
+        _search_netease_lyric_candidates(clean_title, clean_artist, req_dur),
+        return_exceptions=True,
+    )
+    candidates: list[dict[str, Any]] = []
+    for grp in groups:
+        if isinstance(grp, list):
+            candidates.extend(grp)
+    candidates.sort(key=lambda c: -float(c.get('score') or -999.0))
 
-    # 2. 回退 LRCLIB 免费歌词库（优先 syncedLyrics）
+    best_lrc = ''
+    best_provider = ''
+    best_total = -999.0
+    tried = 0
+    for cand in candidates:
+        if tried >= 5:
+            break
+        base_score = float(cand.get('score') or -999.0)
+        if base_score < 5.0 and best_lrc:
+            break
+        if base_score < -15.0:
+            continue
+        tried += 1
+        lrc = await _fetch_candidate_lrc(cand, req_dur)
+        ok, content_bonus = _score_lrc_payload(lrc, req_dur)
+        if not ok:
+            continue
+        total = base_score + content_bonus
+        if total > best_total:
+            best_total = total
+            best_lrc = lrc
+            best_provider = str(cand.get('provider') or 'online')
+        # 命中高分精准时长同步歌词时立即返回，减少不必要上游请求
+        if base_score >= 95.0 and content_bonus >= 28.0:
+            return best_lrc, best_provider
+
+    if best_lrc and best_total >= 15.0:
+        return best_lrc, best_provider
+
+    # 2. 回退海外 LRCLIB 免费歌词库（优先匹配时长最接近的 syncedLyrics）
     headers = {'User-Agent': _DEFAULT_UA}
     attempts = [proxy, None] if proxy else [None]
     for cur_proxy in attempts:
         try:
             async with httpx.AsyncClient(proxy=cur_proxy, trust_env=False, timeout=8.0) as client:
-                params = {'track_name': clean_title}
+                params: dict[str, Any] = {'track_name': clean_title}
                 if clean_artist:
                     params['artist_name'] = clean_artist
+                if req_dur:
+                    params['duration'] = str(int(round(req_dur)))
                 resp = await client.get('https://lrclib.net/api/get', params=params, headers=headers)
                 if resp.status_code == 200:
                     data = resp.json() or {}
-                    lrc = str(data.get('syncedLyrics') or data.get('plainLyrics') or '').strip()
-                    if lrc and parse_lrc_lines(lrc):
-                        return lrc, 'lrclib'
+                    lrc = clean_lrc_text(str(data.get('syncedLyrics') or data.get('plainLyrics') or ''))
+                    ok, content_bonus = _score_lrc_payload(lrc, req_dur)
+                    if ok:
+                        score = _score_lyric_candidate(
+                            clean_title,
+                            clean_artist,
+                            req_dur,
+                            str(data.get('trackName') or clean_title),
+                            str(data.get('artistName') or clean_artist),
+                            float(data.get('duration') or 0) or None,
+                        ) + content_bonus
+                        if score > best_total:
+                            best_total = score
+                            best_lrc = lrc
+                            best_provider = 'lrclib'
                 resp2 = await client.get(
                     'https://lrclib.net/api/search',
                     params={'q': f'{clean_title} {clean_artist}'.strip()},
                     headers=headers,
                 )
                 if resp2.status_code == 200 and isinstance(resp2.json(), list):
-                    for item in resp2.json()[:3]:
-                        lrc = str(item.get('syncedLyrics') or item.get('plainLyrics') or '').strip()
-                        if lrc and parse_lrc_lines(lrc):
-                            return lrc, 'lrclib'
+                    for item in resp2.json()[:5]:
+                        lrc = clean_lrc_text(str(item.get('syncedLyrics') or item.get('plainLyrics') or ''))
+                        ok, content_bonus = _score_lrc_payload(lrc, req_dur)
+                        if not ok:
+                            continue
+                        score = _score_lyric_candidate(
+                            clean_title,
+                            clean_artist,
+                            req_dur,
+                            str(item.get('trackName') or ''),
+                            str(item.get('artistName') or ''),
+                            float(item.get('duration') or 0) or None,
+                        ) + content_bonus
+                        if score > best_total:
+                            best_total = score
+                            best_lrc = lrc
+                            best_provider = 'lrclib'
             break
         except Exception:
             continue
-    return '', ''
+    return (best_lrc, best_provider) if best_lrc else ('', '')

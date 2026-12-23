@@ -179,7 +179,17 @@
       <section class="lyrics-stage" id="lyricsStage" hidden aria-label="纯歌词播放界面">
         <div class="stage-top">
           <button type="button" class="pill-btn" id="closeStageBtn">↓ 返回列表</button>
-          <div class="stage-actions" id="stageActions"></div>
+          <div class="stage-actions" id="stageActions">
+            <div class="lyric-sync-bar" id="lyricSyncBar" hidden aria-label="歌词同步微调">
+              <span class="lyric-sync-label" id="lyricOffsetLabel">同步 0.0s</span>
+              <button type="button" class="pill-btn small" id="lyricEarlier2Btn" title="歌词慢了时点击：歌词提前 2 秒">提前 2s</button>
+              <button type="button" class="pill-btn small" id="lyricEarlierHalfBtn" title="歌词慢了时点击：歌词提前 0.5 秒">提前 0.5s</button>
+              <button type="button" class="pill-btn small" id="lyricLaterHalfBtn" title="歌词快了时点击：歌词延后 0.5 秒">延后 0.5s</button>
+              <button type="button" class="pill-btn small" id="lyricLater2Btn" title="歌词快了时点击：歌词延后 2 秒">延后 2s</button>
+              <button type="button" class="pill-btn small" id="lyricOffsetResetBtn" title="恢复当前歌词原始时间轴">归零</button>
+              <button type="button" class="primary-btn small" id="lyricOffsetSaveBtn" title="将调整后的时间轴永久写入本地 .lrc 文件" hidden>保存偏移</button>
+            </div>
+          </div>
         </div>
         <div class="stage-body">
           <div class="stage-info">

@@ -37,6 +37,8 @@ const state = {
   volume: Number(localStorage.getItem('music_volume') ?? '0.8'),
   muted: false,
   currentTrack: null,
+  rawLyricText: '',
+  lyricOffsetSec: 0,
   lyricLines: [],
   activeLyricIdx: -1,
   lyricLoading: false,
@@ -167,17 +169,27 @@ function fmtBytes(bytes) {
 }
 
 /**
- * 解析 LRC 同步歌词（或纯文本歌词）为按时间升序排列的行数组。
+ * 解析 LRC 同步歌词（或纯文本歌词）为按时间升序排列的行数组，完整应用标准 [offset:±ms] 偏移。
  */
 function parseLRC(raw) {
   if (!raw) return [];
   const timed = [];
   const plain = [];
+  let offsetSec = 0;
+  let seq = 0;
   const timeRe = /\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
-  const metaRe = /^\[(ti|ar|al|by|offset|re|ve):.*\]$/i;
+  const offsetRe = /^\[offset:\s*([+-]?\d+)\s*\]$/i;
+  const metaRe = /^\[(ti|ar|al|by|offset|re|ve|ver|id|hash|total|sign|qq|language|kana):.*\]$/i;
   for (const lineRaw of String(raw).replace(/\r\n?/g, '\n').split('\n')) {
-    const line = lineRaw.trim();
-    if (!line || metaRe.test(line)) continue;
+    const line = lineRaw.replace(/^[\ufeff\u200b]+/, '').trim();
+    if (!line) continue;
+    const offMatch = line.match(offsetRe);
+    if (offMatch) {
+      const ms = Number(offMatch[1]);
+      if (Number.isFinite(ms)) offsetSec = ms / 1000;
+      continue;
+    }
+    if (metaRe.test(line)) continue;
     const matches = [...line.matchAll(timeRe)];
     const text = line.replace(timeRe, '').trim();
     if (!text) continue;
@@ -187,14 +199,56 @@ function parseLRC(raw) {
         const mm = Number(m[2] || 0);
         const ss = Number(m[3] || 0);
         const frac = m[4] ? Number(`0.${m[4]}`) : 0;
-        timed.push({ time: hh * 3600 + mm * 60 + ss + frac, text });
+        timed.push({ time: hh * 3600 + mm * 60 + ss + frac, seq: seq++, text });
       }
     } else {
       plain.push({ time: null, text });
     }
   }
-  if (timed.length) return timed.sort((a, b) => a.time - b.time);
+  if (timed.length) {
+    return timed
+      .map((item) => ({ time: Math.max(0, item.time - offsetSec), seq: item.seq, text: item.text }))
+      .sort((a, b) => (a.time - b.time) || (a.seq - b.seq))
+      .map(({ time, text }) => ({ time, text }));
+  }
   return plain;
+}
+
+/**
+ * 将 LRC 原文中的所有时间戳按指定秒数（正值提前、负值延后）平移并合并旧 [offset] 标签，返回标准 LRC 文本。
+ */
+function shiftLrcTimestamps(raw, advanceSec) {
+  if (!raw) return '';
+  const timeRe = /\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+  const offsetRe = /^\[offset:\s*([+-]?\d+)\s*\]$/i;
+  let existingOffsetSec = 0;
+  const lines = String(raw).replace(/\r\n?/g, '\n').split('\n');
+  for (const lineRaw of lines) {
+    const off = lineRaw.replace(/^[\ufeff\u200b]+/, '').trim().match(offsetRe);
+    if (off && Number.isFinite(Number(off[1]))) {
+      existingOffsetSec = Number(off[1]) / 1000;
+    }
+  }
+  const totalAdvance = existingOffsetSec + (Number(advanceSec) || 0);
+  const formatTag = (sec) => {
+    const clamped = Math.max(0, sec);
+    const totalCs = Math.round(clamped * 100);
+    const mm = Math.floor(totalCs / 6000);
+    const ss = Math.floor((totalCs % 6000) / 100);
+    const cs = totalCs % 100;
+    return `[${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(cs).padStart(2, '0')}]`;
+  };
+  const out = [];
+  for (const lineRaw of lines) {
+    const cleaned = lineRaw.replace(/^[\ufeff\u200b]+/, '');
+    if (offsetRe.test(cleaned.trim())) continue;
+    const shifted = cleaned.replace(timeRe, (_, h, m, s, frac) => {
+      const sec = Number(h || 0) * 3600 + Number(m || 0) * 60 + Number(s || 0) + (frac ? Number(`0.${frac}`) : 0);
+      return formatTag(sec - totalAdvance);
+    });
+    out.push(shifted);
+  }
+  return out.join('\n').trim();
 }
 
 /**
@@ -389,6 +443,7 @@ async function loadAndPlayTrack(track, seekSec = null) {
   $('#stageEditInfoBtn').hidden = track.kind !== 'library';
   $('#stageDownloadBtn').hidden = track.kind !== 'online' && track.kind !== 'chart';
   $('#stageFetchLyricBtn').hidden = track.kind !== 'library';
+  $('#stageFetchLyricBtn').textContent = track.raw?.has_lyric ? '重新匹配歌词' : '在线补歌词';
   $('#stageEditLyricBtn').hidden = track.kind !== 'library';
 
   if (track.kind === 'chart') {
@@ -514,12 +569,97 @@ function renderBottomLyricBar(activeIdx = state.activeLyricIdx) {
 }
 
 /**
+ * 刷新纯歌词页顶部的歌词时间微调工具条文案与保存按钮可见性。
+ */
+function updateLyricSyncUI() {
+  const bar = $('#lyricSyncBar');
+  const label = $('#lyricOffsetLabel');
+  const saveBtn = $('#lyricOffsetSaveBtn');
+  if (!bar || !label || !saveBtn) return;
+  const hasTimed = state.lyricLines.length > 0 && state.lyricLines[0].time !== null;
+  bar.hidden = !hasTimed;
+  if (!hasTimed) return;
+  const off = Math.round((state.lyricOffsetSec || 0) * 10) / 10;
+  if (Math.abs(off) < 0.05) {
+    label.textContent = '同步 0.0s';
+  } else if (off > 0) {
+    label.textContent = `已提前 ${off.toFixed(1)}s`;
+  } else {
+    label.textContent = `已延后 ${Math.abs(off).toFixed(1)}s`;
+  }
+  const canSave = state.currentTrack?.kind === 'library' && Math.abs(off) >= 0.05;
+  saveBtn.hidden = !canSave;
+}
+
+/**
+ * 实时调整当前歌词同步偏移（deltaSec > 0 歌词提前，< 0 歌词延后，传入 null 归零）。
+ */
+function adjustLyricOffset(deltaSec) {
+  if (!state.lyricLines.length || state.lyricLines[0].time === null) return;
+  if (deltaSec === null) {
+    state.lyricOffsetSec = 0;
+  } else {
+    state.lyricOffsetSec = Math.round(((state.lyricOffsetSec || 0) + deltaSec) * 10) / 10;
+  }
+  updateLyricSyncUI();
+  syncActiveLyric(audio.currentTime || 0, true);
+}
+
+/**
+ * 将当前调整好的歌词偏移量永久写入本地 .lrc 文件并同步重建索引。
+ */
+async function saveLyricOffsetToServer() {
+  const track = state.currentTrack;
+  if (!track || track.kind !== 'library' || !track.id || !state.rawLyricText) return;
+  const off = Math.round((state.lyricOffsetSec || 0) * 10) / 10;
+  if (Math.abs(off) < 0.05) return;
+  const shifted = shiftLrcTimestamps(state.rawLyricText, off);
+  const saveBtn = $('#lyricOffsetSaveBtn');
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    await apiFetch(`/library/${track.id}/lyric`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lyric: shifted }),
+    });
+    state.rawLyricText = shifted;
+    state.lyricOffsetSec = 0;
+    state.lyricLines = parseLRC(shifted);
+    const box = $('#stageLyrics');
+    box.innerHTML = '';
+    state.lyricLines.forEach((line, idx) => {
+      const div = document.createElement('div');
+      div.className = 'lrc-line';
+      div.dataset.idx = String(idx);
+      div.textContent = line.text;
+      if (line.time !== null) {
+        div.title = `点击跳至 ${fmtTime(line.time)}`;
+        div.onclick = () => {
+          if (Number.isFinite(audio.duration)) audio.currentTime = Math.max(0, line.time - (state.lyricOffsetSec || 0));
+        };
+      }
+      box.appendChild(div);
+    });
+    updateLyricSyncUI();
+    syncActiveLyric(audio.currentTime || 0, true);
+    showToast(`已将歌词偏移（${off > 0 ? '提前' : '延后'} ${Math.abs(off).toFixed(1)}s）永久保存到 .lrc`);
+  } catch (err) {
+    showToast('保存歌词偏移失败：' + err.message);
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+/**
  * 为当前播放曲目读取并渲染纯歌词视图与最下方双行歌词条；缺失歌词时自动下载一次，失败则不再重试。
  */
 async function loadLyricsForTrack(track) {
+  state.rawLyricText = '';
+  state.lyricOffsetSec = 0;
   state.lyricLines = [];
   state.activeLyricIdx = -1;
   state.lyricLoading = true;
+  updateLyricSyncUI();
   renderBottomLyricBar(-1);
   const box = $('#stageLyrics');
   box.innerHTML = '<div class="lyric-empty">正在读取歌词…</div>';
@@ -551,7 +691,9 @@ async function loadLyricsForTrack(track) {
   }
   if (state.currentTrack?.key !== track.key) return;
   state.lyricLoading = false;
+  state.rawLyricText = raw;
   state.lyricLines = parseLRC(raw);
+  updateLyricSyncUI();
   if (!state.lyricLines.length) {
     if (autoFetchFailed || (!raw && track.kind !== 'local')) {
       state.lyricFetchFailedKeys.add(track.key);
@@ -561,8 +703,11 @@ async function loadLyricsForTrack(track) {
     return;
   }
   state.lyricFetchFailedKeys.delete(track.key);
+  if (track.kind === 'library' && track.raw) {
+    track.raw.has_lyric = true;
+    $('#stageFetchLyricBtn').textContent = '重新匹配歌词';
+  }
   if (autoFetched && track.kind === 'library') {
-    if (track.raw) track.raw.has_lyric = true;
     showToast(`已自动下载并保存歌词：${track.title}`);
     if (state.view === 'library') refreshLibrary($('#searchInput').value);
     else if (state.view === 'playlist' && state.activePlaylistId) loadPlaylistTracks(state.activePlaylistId, $('#searchInput').value);
@@ -576,7 +721,7 @@ async function loadLyricsForTrack(track) {
     if (line.time !== null) {
       div.title = `点击跳至 ${fmtTime(line.time)}`;
       div.onclick = () => {
-        if (Number.isFinite(audio.duration)) audio.currentTime = line.time;
+        if (Number.isFinite(audio.duration)) audio.currentTime = Math.max(0, line.time - (state.lyricOffsetSec || 0));
       };
     }
     box.appendChild(div);
@@ -585,16 +730,17 @@ async function loadLyricsForTrack(track) {
 }
 
 /**
- * 随音频播放进度高亮并平滑居中滚动当前歌词行，同时刷新最下方双行实时歌词条。
+ * 随音频播放进度与同步偏移高亮并平滑居中滚动当前歌词行，同时刷新最下方双行实时歌词条。
  */
 function syncActiveLyric(currentSec, force = false) {
   if (!state.lyricLines.length || state.lyricLines[0].time === null) {
     if (force) renderBottomLyricBar(-1);
     return;
   }
+  const effectiveSec = Math.max(0, currentSec + (state.lyricOffsetSec || 0));
   let idx = -1;
   for (let i = 0; i < state.lyricLines.length; i++) {
-    if (state.lyricLines[i].time <= currentSec + 0.18) idx = i;
+    if (state.lyricLines[i].time <= effectiveSec + 0.18) idx = i;
     else break;
   }
   if (!force && idx === state.activeLyricIdx) return;
@@ -1099,6 +1245,7 @@ function openTrackContextMenu(ev, target) {
     items.push({ label: '✎ 编辑歌曲信息', onClick: () => openTrackInfoDialog(track) });
     if (track.has_lyric) {
       items.push({ label: '词 编辑 / 查看歌词', onClick: () => openLyricEditor(track) });
+      items.push({ label: '词 重新匹配歌词', onClick: () => fetchLyricForLocalTrack(track) });
     } else {
       items.push({ label: '词 在线补歌词', onClick: () => fetchLyricForLocalTrack(track) });
     }
@@ -1108,6 +1255,10 @@ function openTrackContextMenu(ev, target) {
         onClick: () => triggerTrackQualityUpgrade(track),
       });
     }
+    items.push({
+      label: '↑ 上传替换音频',
+      onClick: () => triggerTrackAudioReplace(track),
+    });
     if (track.audio_url) {
       items.push({
         label: '↓ 下载到本机',
@@ -2043,20 +2194,23 @@ async function replaceTrackAudioOnServer(track, file) {
 }
 
 /**
- * 一键免登录在线为本地歌曲补全 .lrc 歌词并更新模糊索引。
+ * 一键按音频精确时长免登录在线匹配或重抓本地曲目的 .lrc 歌词并更新模糊索引。
  */
 async function fetchLyricForLocalTrack(track) {
-  showToast(`正在为《${track.title}》补抓歌词…`);
+  const providerLabels = { qq: 'QQ音乐', kugou: '酷狗音乐', netease: '网易云', lrclib: 'LRCLIB' };
+  showToast(`正在按时长精准匹配《${track.title}》歌词…`);
   try {
     const res = await apiFetch(`/library/${track.id}/fetch-lyric`, { method: 'POST' });
-    showToast(`已补全并保存歌词（来源：${res.provider}）`);
+    const label = providerLabels[res.provider] || res.provider || '在线歌词库';
+    showToast(`已匹配并保存歌词（来源：${label}）`);
     await refreshLibrary(state.view === 'library' ? $('#searchInput').value : '');
     if (state.activePlaylistId && state.view === 'playlist') await loadPlaylistTracks(state.activePlaylistId);
     if (state.currentTrack?.key === `library:${track.id}`) {
+      if (state.currentTrack.raw) state.currentTrack.raw.has_lyric = true;
       await loadLyricsForTrack(state.currentTrack);
     }
   } catch (err) {
-    showToast('补歌词失败：' + err.message);
+    showToast('匹配歌词失败：' + err.message);
   }
 }
 
@@ -3372,6 +3526,12 @@ function initEvents() {
   $('#stageEditLyricBtn').onclick = () => {
     if (state.currentTrack?.kind === 'library') openLyricEditor(state.currentTrack.raw);
   };
+  $('#lyricEarlier2Btn').onclick = () => adjustLyricOffset(2);
+  $('#lyricEarlierHalfBtn').onclick = () => adjustLyricOffset(0.5);
+  $('#lyricLaterHalfBtn').onclick = () => adjustLyricOffset(-0.5);
+  $('#lyricLater2Btn').onclick = () => adjustLyricOffset(-2);
+  $('#lyricOffsetResetBtn').onclick = () => adjustLyricOffset(null);
+  $('#lyricOffsetSaveBtn').onclick = () => saveLyricOffsetToServer();
 
   // 底部播放控制与抽屉（点击播放模式向上弹出列表直选）
   $('#modeBtn').onclick = (e) => {

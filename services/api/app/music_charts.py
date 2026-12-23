@@ -771,8 +771,16 @@ async def fetch_chart_track_lyric(chart_id: str, item: dict[str, Any]) -> str:
     with _FAILED_CHART_LYRIC_LOCK:
         if fail_key in _FAILED_CHART_LYRIC_KEYS:
             return ''
+    dur_sec = None
+    raw_dur = str(item.get('duration') or '').strip()
+    if ':' in raw_dur:
+        try:
+            parts = [float(p) for p in raw_dur.split(':')]
+            dur_sec = parts[0] * 60 + parts[1] if len(parts) == 2 else (parts[0] * 3600 + parts[1] * 60 + parts[2] if len(parts) == 3 else None)
+        except ValueError:
+            dur_sec = None
     try:
-        lrc, _ = await online_fetch_lyric(item.get('song_name') or '', item.get('singers') or '')
+        lrc, _ = await online_fetch_lyric(item.get('song_name') or '', item.get('singers') or '', duration_sec=dur_sec)
     except Exception:
         lrc = ''
     if lrc:

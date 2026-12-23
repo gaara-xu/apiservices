@@ -41,7 +41,9 @@ from .music_charts import (
 )
 from .music_fuzzy import (
     build_track_index_fields,
+    clean_lrc_text,
     fuzzy_search_tracks,
+    lrc_matches_duration,
     normalize_text,
     online_fetch_lyric,
     online_lyric_lookup,
@@ -450,6 +452,34 @@ def _attach_playlists_to_rows(cur, rows: list[dict[str, Any]]) -> list[dict[str,
         row['playlist_ids'] = pids
         row['playlists'] = [pl_lookup[pid] for pid in pids]
     return rows
+
+
+def _parse_duration_seconds(val: Any) -> float | None:
+    """将秒数或 mm:ss / hh:mm:ss 时长文本解析为浮点秒数，无法识别时返回 None。"""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if val > 0 else None
+    text = str(val).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+        return num if num > 0 else None
+    except ValueError:
+        pass
+    parts = text.split(':')
+    if 2 <= len(parts) <= 3:
+        try:
+            nums = [float(p) for p in parts]
+        except ValueError:
+            return None
+        if len(nums) == 2:
+            sec = nums[0] * 60 + nums[1]
+        else:
+            sec = nums[0] * 3600 + nums[1] * 60 + nums[2]
+        return sec if sec > 0 else None
+    return None
 
 
 def _format_duration_label(sec: float | None) -> str:
@@ -1248,16 +1278,19 @@ def _run_chart_download_task(
 
             ext = chosen['ext']
             source_short = chosen.get('source_short') or item.get('platform') or 'online'
-            raw_lrc = str(chosen.get('lyric') or '').strip()
+            audio_dur = extract_audio_metadata(part_path, f'tmp.{ext}').get('duration_sec') or _parse_duration_seconds(item.get('duration'))
+            raw_lrc = clean_lrc_text(str(chosen.get('lyric') or ''))
             lyric_src = source_short if raw_lrc else ''
-            if not raw_lrc:
+            if not raw_lrc or (audio_dur and not lrc_matches_duration(raw_lrc, audio_dur)):
                 try:
-                    fetched_lrc, fetched_provider = asyncio.run(online_fetch_lyric(song_name, singers))
-                    raw_lrc = fetched_lrc
-                    if raw_lrc:
+                    fetched_lrc, fetched_provider = asyncio.run(
+                        online_fetch_lyric(song_name, singers, duration_sec=audio_dur)
+                    )
+                    if fetched_lrc:
+                        raw_lrc = fetched_lrc
                         lyric_src = fetched_provider or 'online'
                 except Exception:
-                    raw_lrc = ''
+                    pass
 
             _commit_unique_downloaded_file(
                 download_id=download_id,
@@ -1482,8 +1515,9 @@ async def get_online_lyric(token: str, auto_fetch: int = Query(0, ge=0, le=1)):
         return {'lyric': '', 'auto_fetched': False, 'auto_fetch_failed': True}
     title = str(getattr(song, 'song_name', '') or '').strip()
     artist = str(getattr(song, 'singers', '') or '').strip()
+    song_dur = _parse_duration_seconds(getattr(song, 'duration', None))
     try:
-        lrc, provider = await online_fetch_lyric(title, artist)
+        lrc, provider = await online_fetch_lyric(title, artist, duration_sec=song_dur)
     except Exception:
         lrc, provider = '', ''
     if lrc:
@@ -1881,17 +1915,20 @@ def _run_download_task(
             if done <= 0:
                 raise ValueError('下载文件为空')
 
-            # 自动同存同名 .lrc 歌词到 /resources/mp3
-            raw_lrc = str(getattr(song, 'lyric', '') or '').strip()
+            # 自动同存同名 .lrc 歌词到 /resources/mp3，并按实际音频时长校验避免错版残缺歌词
+            audio_dur = extract_audio_metadata(part_path, f'tmp.{ext}').get('duration_sec') or _parse_duration_seconds(getattr(song, 'duration', None))
+            raw_lrc = clean_lrc_text(str(getattr(song, 'lyric', '') or ''))
             lyric_src = source_short if raw_lrc else ''
-            if not raw_lrc:
+            if not raw_lrc or (audio_dur and not lrc_matches_duration(raw_lrc, audio_dur)):
                 try:
-                    fetched_lrc, fetched_provider = asyncio.run(online_fetch_lyric(song_name, singers))
-                    raw_lrc = fetched_lrc
-                    if raw_lrc:
+                    fetched_lrc, fetched_provider = asyncio.run(
+                        online_fetch_lyric(song_name, singers, duration_sec=audio_dur)
+                    )
+                    if fetched_lrc:
+                        raw_lrc = fetched_lrc
                         lyric_src = fetched_provider or 'online'
                 except Exception:
-                    raw_lrc = ''
+                    pass
 
             _commit_unique_downloaded_file(
                 download_id=download_id,
@@ -2769,7 +2806,12 @@ async def get_local_lyric(track_id: str, auto_fetch: int = Query(0, ge=0, le=1))
         return {'lyric': '', 'lyric_file': None, 'auto_fetched': False, 'auto_fetch_failed': False}
     try:
         try:
-            lrc, provider = await online_fetch_lyric(row.get('title') or '', row.get('artist') or '')
+            track_dur = _parse_duration_seconds(row.get('duration_sec'))
+            lrc, provider = await online_fetch_lyric(
+                row.get('title') or '',
+                row.get('artist') or '',
+                duration_sec=track_dur,
+            )
         except Exception:
             lrc, provider = '', ''
         if lrc:
@@ -2830,13 +2872,20 @@ def save_local_lyric(track_id: str, body: LyricSaveBody):
 
 @router.post('/api/v1/music/library/{track_id}/fetch-lyric')
 async def fetch_local_lyric(track_id: str):
-    """为缺少歌词的本地曲目免登录在线抓取 .lrc 歌词并写入 /resources/mp3 与歌曲总表模糊索引。"""
+    """按歌名、歌手与实际音频时长免登录在线匹配或重抓精准 .lrc 歌词，写入 /resources/mp3 并刷新歌曲总表模糊索引。"""
     with connect() as conn, conn.cursor() as cur:
         row = _get_track_or_404(cur, track_id)
     audio_path = resolve_mp3_path(row['rel_path'])
     if not audio_path.is_file():
         raise HTTPException(404, '对应音频文件不存在')
-    lrc, provider = await online_fetch_lyric(row.get('title') or '', row.get('artist') or '')
+    track_dur = _parse_duration_seconds(row.get('duration_sec'))
+    if not track_dur:
+        track_dur = extract_audio_metadata(audio_path, row['rel_path']).get('duration_sec')
+    lrc, provider = await online_fetch_lyric(
+        row.get('title') or '',
+        row.get('artist') or '',
+        duration_sec=track_dur,
+    )
     if not lrc:
         raise HTTPException(404, '未在免登录歌词库中找到匹配歌词')
     lrc_path = audio_path.with_suffix('.lrc')

@@ -36,10 +36,29 @@ def show_answer(chunks):
     return "".join(reply).strip()
 
 
-# 使用本机模型模板和对话缓存，按完整问答轮次控制上下文大小。
+# 只读取部署目录中的本地提示词，用系统消息限定适用范围，不把规则文件当成待执行的请求。
+def load_instructions():
+    path = Path(__file__).with_name("系统提示词.txt")
+    if not path.is_file():
+        return []
+    rules = path.read_text(encoding="utf-8-sig").strip()
+    if not rules:
+        return []
+    scope = (
+        "以下是用户的长期要求，仅在用户讨论或请求对应主题时遵守，其他话题不引用。"
+        "不要主动执行文档中的任务。当前是离线文字聊天，不能联网、试听或制作音频，"
+        "请区分方案和实际完成的操作。"
+    )
+    return [{"role": "system", "content": f"{scope}\n\n{rules}"}]
+
+
+# 启动时读取长期要求，清空对话只重置聊天记录与缓存，系统提示词仍计入上下文。
 def main():
     if not MODEL.is_dir():
         raise SystemExit(f"缺少本地模型目录 {MODEL}")
+    instructions = load_instructions()
+    if instructions:
+        print("已加载本地系统提示词。", flush=True)
     model, processor = load(str(MODEL), trust_remote_code=False)
     history = []
     cache = PromptCacheState()
@@ -57,7 +76,7 @@ def main():
             continue
         user = {"role": "user", "content": question}
         prompt = processor.apply_chat_template(
-            history + [user], tokenize=False, add_generation_prompt=True,
+            instructions + history + [user], tokenize=False, add_generation_prompt=True,
             reasoning_effort="low",
         )
         remaining = CONTEXT - len(processor.tokenizer.encode(prompt, add_special_tokens=False))

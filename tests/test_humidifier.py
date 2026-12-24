@@ -107,6 +107,7 @@ class HumidifierTests(unittest.TestCase):
         self.assertEqual(data['state'], 'on')
         self.assertEqual(data['water_level'], 17.0)
         self.assertIsNone(data['water_level_unit'])
+        self.assertEqual(data['water_level_state'], '17')
         self.assertFalse(data['low_water'])
         self.assertEqual(data['water_status'], 'Normal')
         self.assertEqual(data['fault'], '无故障')
@@ -127,6 +128,7 @@ class HumidifierTests(unittest.TestCase):
         self.assertEqual(resp.json(), {
             'state': 'on',
             'water_level': 8.0,
+            'water_level_state': '8',
             'low_water': False,
             'water_status': 'Normal',
             'fault': '无故障',
@@ -147,6 +149,7 @@ class HumidifierTests(unittest.TestCase):
         self.assertEqual(resp.json(), {
             'state': 'on',
             'water_level': 0.0,
+            'water_level_state': '0',
             'low_water': False,
             'water_status': 'Normal',
             'fault': '无故障',
@@ -187,6 +190,48 @@ class HumidifierTests(unittest.TestCase):
         self.assertTrue(body['accepted'])
         self.assertEqual(body['reason'], 'low_water')
         mock_off.assert_called_once()
+
+    def test_check_water_turns_off_when_online_water_level_drops_to_unknown(self):
+        """开机且辅助传感器正常在线，唯独水位枚举跌破 8% 上报为 unknown 时应立即关机；离线或全 unknown 不误关。"""
+        # 1. 真实 0%-8% 区间场景：本体 on、water_status=Normal、fault=无故障、water_level=unknown -> 关机
+        low_unknown_states = build_states(power='on', water_level='unknown', water_status='Normal', fault='无故障')
+        with mock.patch('app.humidifier.authorization', return_value={'Authorization': 'Bearer test'}), \
+             mock.patch('app.humidifier.httpx.Client', return_value=FakeClient(low_unknown_states)), \
+             mock.patch('app.humidifier.turn_off', return_value={'accepted': True}) as mock_off:
+            resp = self.client.get('/api/v1/home-assistant/humidifier/check-water')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {
+            'state': 'on',
+            'water_level': None,
+            'water_level_state': 'unknown',
+            'low_water': False,
+            'water_status': 'Normal',
+            'fault': '无故障',
+            'threshold': 8.0,
+            'accepted': True,
+            'reason': 'low_water',
+        })
+        mock_off.assert_called_once()
+
+        # 2. 水位传感器明确报 unavailable（离线/断连）时不能误关
+        unavail_level_states = build_states(power='on', water_level='unavailable', water_status='Normal', fault='无故障')
+        with mock.patch('app.humidifier.authorization', return_value={'Authorization': 'Bearer test'}), \
+             mock.patch('app.humidifier.httpx.Client', return_value=FakeClient(unavail_level_states)), \
+             mock.patch('app.humidifier.turn_off') as mock_off_unavail:
+            resp_u = self.client.get('/api/v1/home-assistant/humidifier/check-water')
+        self.assertEqual(resp_u.status_code, 200)
+        self.assertEqual(resp_u.json()['reason'], 'water_unavailable')
+        self.assertEqual(resp_u.json()['water_level_state'], 'unavailable')
+        mock_off_unavail.assert_not_called()
+
+        # 3. 显式传 threshold=0（仅依赖硬件 Low-water/水位偏低）时，不因 unknown 提前关机
+        with mock.patch('app.humidifier.authorization', return_value={'Authorization': 'Bearer test'}), \
+             mock.patch('app.humidifier.httpx.Client', return_value=FakeClient(low_unknown_states)), \
+             mock.patch('app.humidifier.turn_off') as mock_off_zero:
+            resp_z = self.client.get('/api/v1/home-assistant/humidifier/check-water?threshold=0')
+        self.assertEqual(resp_z.status_code, 200)
+        self.assertEqual(resp_z.json()['reason'], 'water_unavailable')
+        mock_off_zero.assert_not_called()
 
     def test_check_water_supports_custom_threshold(self):
         """支持通过 threshold 查询参数覆盖默认 8% 阈值。"""
